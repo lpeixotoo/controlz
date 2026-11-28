@@ -236,7 +236,7 @@ Goal: pick a local route for the S4NQ09WA51A and control it from the CLI. Route 
 
 ### T1.10 — CA name constraints on the real AC
 - status: todo
-- deps: T1.9
+- deps: T1.9, B2
 - owner: implementer
 - files: core/src/ac/pki.rs, cli/src/ac.rs, docs/knowledge_base.md
 - kb: AC — local control options (T1.1 findings: TLS / certificates); Decisions (D20, hostname decision from T1.9); Gotchas (AC server security)
@@ -247,6 +247,21 @@ Goal: pick a local route for the S4NQ09WA51A and control it from the CLI. Route 
   - [ ] The AC re-provisions with the constrained CA and `controlz ac status|set` still work
   - [ ] Result recorded in the KB; if the module rejects the constraint, revert to the unconstrained CA, re-provision, and record why
 - notes: needs the user at the AC (setup mode, Wi-Fi switch, password in their own Terminal), as in T1.9.
+
+
+### T1.11 — Does the AC check the server certificate? + plain-IP retest
+- status: todo
+- deps: T1.9, B2
+- owner: implementer
+- files: cli/src/ac.rs, core/src/ac/pki.rs, docs/knowledge_base.md
+- kb: AC — local control options (T1.1 findings: TLS / certificates); Decisions (D21, D22); Gotchas (AC server security)
+- design: -
+- approach: From the 2026-11-28 security review: the AC is never given our CA (only `/route/certificate` serves it, and the AC never fetched it), so it most likely accepts any server certificate on 443 and 8883. Add a test-only way to serve (a) a server cert from an unrelated CA and (b) a cert with the wrong hostname; see whether the AC still connects. Then retest a plain IP as the route host (never fairly tested, because the AC wasn't contacting the Mac at all in that run). If it works, there's no DNS in the path at all, which shrinks T7.5 and removes the sslip.io/DNS-hijack path.
+- acceptance:
+  - [ ] Result for a foreign-CA cert and for a wrong-hostname cert recorded in the KB (connects / refuses)
+  - [ ] Plain IP as the route host tried on the device; result recorded; if it works, D22 amended with the user's OK
+  - [ ] The test-only cert options can't be used by accident in normal `serve` (flag clearly marked, off by default)
+- notes: needs the user at the AC (re-provisioning), so it waits for B2 (setup must not send the Wi-Fi password unchecked again).
 
 ## P2 — Swift bridge
 Goal: expose the Rust core to Swift with uniffi and a one-command build.
@@ -639,6 +654,42 @@ Goal: nice-to-haves.
   - [ ] "busy" and "not connected" drop the owed entry; "timed out" keeps it (tests)
   - [ ] The controller.rs comment describes the real effect
 - notes: from the T1.9 review (user asked to log it, 2026-11-28).
+
+### B2 — Setup sends the Wi-Fi password to any device on the setup port
+- status: todo
+- severity: major
+- deps: -
+- owner: implementer
+- affects: T1.3, T1.9
+- files: core/src/ac/tls.rs, core/src/ac/setup.rs, cli/src/ac.rs, core/src/ac/mqtt.rs, docs/knowledge_base.md
+- kb: AC — local control options (T1.1 findings: SoftAP setup, TLS / certificates); Decisions (D21); Gotchas (AC server security)
+- design: -
+- repro: security review (2026-11-28). `module_connector` (tls.rs) uses `SslVerifyMode::NONE` with no pin and no hostname check; `run_provision` (setup.rs) checks only that `getDeviceInfo` returns a non-empty uuid before `setApInfo` sends the SSID and password (base64 only). A fake `LG…` SoftAP with any certificate receives the home Wi-Fi password. The CLI's device-info callback then overwrites `ac.uuid`/`ac.host` with the peer's uuid, and setup opens the D21 pinning window for it, so a fake module also gets its key pinned and locks the real AC out.
+- approach: (1) pin the SPKI SHA-256 of the shared LG setup certificate (KB: self-signed, the same on every device) in `module_connector` via a verify callback; the expected value is a constant in code (it is LG-wide, not a per-device secret). Confirm that in the brief against docs/local.md without copying any per-device value. (2) If `ac.uuid` is set and the reported uuid differs, refuse unless `--new-device`. (3) Before `setApInfo`, show the model and a masked uuid and ask for confirmation (skippable with `--yes` for scripts). (4) Close the MQTT pinning window after the first pin, or after a timeout.
+- acceptance:
+  - [ ] Setup refuses a module whose certificate key isn't the pinned LG one (test with a self-signed cert)
+  - [ ] A uuid different from the saved `ac.uuid` is refused without `--new-device` (test)
+  - [ ] The password is sent only after confirmation (or `--yes`); tests cover both paths
+  - [ ] The pinning window closes after the first pin or the timeout (test)
+  - [ ] KB updated: residual risk = an attacker holding LG's shared setup key (firmware extraction)
+- notes: user asked to log it (2026-11-28). Blocks T1.10 and T1.11, which both re-run setup.
+
+### B3 — `ac.sock`: defence in depth
+- status: todo
+- severity: minor
+- deps: -
+- owner: implementer
+- affects: T1.9
+- files: cli/src/ac_ipc.rs, cli/src/ac.rs
+- kb: macOS platform; Gotchas (AC server security)
+- design: -
+- repro: security review (2026-11-28). `ac.sock` is safe today (folder 0700, socket 0600, only `status`/`set`, 4 KiB / 5 s limits), but there is no peer-uid check, a stale path is removed without checking it is a socket, and the folder check follows symlinks and ignores the owner.
+- approach: `getpeereid` check that the peer uid equals ours; before removing a stale path, require `symlink_metadata` with `file_type().is_socket()`; check that the folder is owned by our uid and is not a symlink.
+- acceptance:
+  - [ ] A connection from another uid is refused (unit test on the check; real cross-user test not required)
+  - [ ] A non-socket file or a symlink at `ac.sock` is not deleted; serve reports an error instead (test)
+  - [ ] A folder owned by someone else, or a symlinked folder, is refused (test)
+- notes: user asked to log it (2026-11-28).
 
 ---
 
