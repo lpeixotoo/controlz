@@ -36,6 +36,7 @@
   - Removed in T0.3 from `[workspace.dependencies]` (no member used them; re-add when TV work starts): `tokio-tungstenite`, `native-tls`, `futures-util`, `serde_json`. Their table rows above are kept as the versions chosen in T0.1.
   - Added in T1.4 (`rust_version` from the crates.io API and each crate's Cargo.toml, 2026-11-26): core `hyper` 1.13.0 with `server`, `http1` (MSRV 1.63, MIT), `hyper-util` 0.1.21 with `tokio` (1.85, MIT; 0.1.20 was 1.64), `http-body-util` 0.1.5 (1.61, MIT). New transitive packages: `http` 1.5.0 (1.57.0), `http-body` 1.1.0 (1.61), `httparse` 1.10.1, `httpdate` 1.0.3 (1.56), `atomic-waker` 1.1.2 (1.36), `smallvec` 1.16.6. The pin 1.100.0 covers all.
   - Added in T1.6 (2026-11-27): core `hex` 0.4.3 (MIT OR Apache-2.0, edition 2018, no `rust-version` declared, no dependencies), for TLV hex payloads.
+  - Lockfile bump (B2 CI fix): transitive `pin-project-lite` 0.2.18 -> 0.2.19 (`cargo update -p pin-project-lite`, nothing else moved). 0.2.18 is yanked; CI's cargo-deny `advisories` check found it 2026-12-04 while the local gate passed on a stale index. 0.2.19: MSRV 1.37, Apache-2.0 OR MIT. (source: CI log; the crate's Cargo.toml)
 
 ## Devices
 - **All appliances are LG** (source: user, 2026-11-25).
