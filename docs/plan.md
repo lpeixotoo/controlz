@@ -268,7 +268,7 @@ Goal: expose the Rust core to Swift with uniffi and a one-command build.
 
 ### T2.1 — uniffi exports (AC)
 - status: todo
-- deps: T1.9, T0.4
+- deps: T1.9, T0.4, B4
 - owner: implementer
 - files: core/src/ffi.rs, core/src/lib.rs
 - kb: Architecture; Decisions (D1)
@@ -413,6 +413,21 @@ Goal: the menu-bar app controlling the AC, built to the specs and reviewed by sc
   - [ ] Reconnects when the AC or network comes back
   - [ ] Designer screenshot review passes
 - notes:
+
+### T4.7 — Setup-network checks in the app
+- status: todo
+- deps: T4.3, B2
+- owner: implementer
+- files: app/Sources/Setup/
+- kb: AC — local control options (Setup authentication (B2 research)); Gotchas (setup residual risk); macOS platform (CoreWLAN + Location)
+- design: docs/design/settings.md
+- approach: From the B2 research (2026-11-28). The app scans Wi-Fi (CoreWLAN) before the user presses the AC's setup button and again after, and continues only if exactly one new `LG…` network appeared. That defeats a fake network set up in advance. It needs Location permission once, explained before macOS asks. The first-setup sheet shows the model, a masked id, "network appeared just now" and the optional sticker check (B2), with "cancel if you didn't press the button".
+- acceptance:
+  - [ ] Setup continues only when exactly one new `LG…` network appeared after the button press; otherwise a clear message
+  - [ ] Location permission is explained before macOS asks; without it, setup explains what's missing
+  - [ ] The first-setup warning, sticker check and confirmation sheet match the spec
+  - [ ] Designer screenshot review passes
+- notes: the T3.2 spec should cover these screens.
 
 ## P5 — TV core + CLI
 Goal: full TV control over the LAN, verified on the user's OLED C1 through the CLI.
@@ -656,23 +671,26 @@ Goal: nice-to-haves.
 - notes: from the T1.9 review (user asked to log it, 2026-11-28).
 
 ### B2 — Setup sends the Wi-Fi password to any device on the setup port
-- status: todo
+- status: done
 - severity: major
 - deps: -
 - owner: implementer
 - affects: T1.3, T1.9
-- files: core/src/ac/tls.rs, core/src/ac/setup.rs, cli/src/ac.rs, core/src/ac/mqtt.rs, docs/knowledge_base.md
-- kb: AC — local control options (T1.1 findings: SoftAP setup, TLS / certificates); Decisions (D21); Gotchas (AC server security)
+- files: core/src/ac/tls.rs, core/src/ac/setup.rs, core/src/ac/mqtt.rs, core/src/ac/ (known-setup-keys data file, ships empty), core/src/config.rs, cli/src/ac.rs, docs/knowledge_base.md
+- kb: AC — local control options (T1.1 findings: SoftAP setup, TLS / certificates, incl. "Setup authentication (B2 research)"); Decisions (D21); Gotchas (AC server security, setup residual risk); macOS platform
 - design: -
 - repro: security review (2026-11-28). `module_connector` (tls.rs) uses `SslVerifyMode::NONE` with no pin and no hostname check; `run_provision` (setup.rs) checks only that `getDeviceInfo` returns a non-empty uuid before `setApInfo` sends the SSID and password (base64 only). A fake `LG…` SoftAP with any certificate receives the home Wi-Fi password. The CLI's device-info callback then overwrites `ac.uuid`/`ac.host` with the peer's uuid, and setup opens the D21 pinning window for it, so a fake module also gets its key pinned and locks the real AC out.
-- approach: (1) pin the SPKI SHA-256 of the shared LG setup certificate (KB: self-signed, the same on every device) in `module_connector` via a verify callback; the expected value is a constant in code (it is LG-wide, not a per-device secret). Confirm that in the brief against docs/local.md without copying any per-device value. (2) If `ac.uuid` is set and the reported uuid differs, refuse unless `--new-device`. (3) Before `setApInfo`, show the model and a masked uuid and ask for confirmation (skippable with `--yes` for scripts). (4) Close the MQTT pinning window after the first pin, or after a timeout.
+- approach: Design chosen by the user after research (2026-11-28, option 1 on 2026-12-03; KB "Setup authentication (B2 research)"). Nothing for the user to configure, and no setup-key fingerprint in the repo. (1) A known-setup-keys data file is compiled into the core (like a CA bundle) and **ships empty**; the mechanism stays for keys that are later shown public and LG-wide. (2) First setup of an AC (nothing remembered): show a plain first-setup warning with the module's setup-key fingerprint, then remember the key and uuid for that AC once the user confirms. (3) Later setups must match the remembered uuid and setup key; a different one is refused without `--new-device`. (4) Optional sticker check on the confirmation: show the last 4 characters of the module's MAC (the uuid tail) and ask whether the module's sticker ends in them; Enter skips, "no" aborts. Shown on screen only, never logged or stored. (5) Before `setApInfo`, confirm (`--yes` for scripts). (6) Close the MQTT pinning window after the first pin, or after 15 min. (7) After setup, wait for the same AC (setup uuid) to connect; if it doesn't within the timeout, warn the user to change the Wi-Fi password.
 - acceptance:
-  - [ ] Setup refuses a module whose certificate key isn't the pinned LG one (test with a self-signed cert)
-  - [ ] A uuid different from the saved `ac.uuid` is refused without `--new-device` (test)
-  - [ ] The password is sent only after confirmation (or `--yes`); tests cover both paths
-  - [ ] The pinning window closes after the first pin or the timeout (test)
-  - [ ] KB updated: residual risk = an attacker holding LG's shared setup key (firmware extraction)
-- notes: user asked to log it (2026-11-28). Blocks T1.10 and T1.11, which both re-run setup.
+  - [x] The known-keys data file ships with no entries, and no setup-key fingerprint appears in code, tests, docs or commit messages (fake test keys only)
+  - [x] First setup shows the first-setup warning and remembers uuid + setup key only after confirmation (test)
+  - [x] A known AC whose uuid or setup key differs from the remembered one is refused without `--new-device` (test with a self-signed cert)
+  - [x] The sticker check: a "no" aborts before `setApInfo`, Enter skips, `--yes` skips it (tests)
+  - [x] The password is sent only after confirmation (or `--yes`); tests cover both paths
+  - [x] The pinning window closes after the first pin or the timeout (test)
+  - [x] If the setup uuid doesn't connect after setup, the user gets the "change your Wi-Fi password" warning (test)
+  - [x] KB updated: what is checked, and the residual risk (first setup trusts the key; an attacker holding LG's shared setup key; relay)
+- notes: user asked to log it (2026-11-28). Blocks T1.10 and T1.11, which both re-run setup. A hard-coded hash in the logic, a user-filled config key and a bundled fingerprint were rejected by the user (the last on 2026-12-03: don't publish it). Redo of the unpushed local branch `b2-setup-module-trust` (never push it). App-side setup-network checks: T4.7. Device finding 2026-12-03: the module drops an idle connection after getDeviceInfo, so setup confirms between two connections (fix round 2); a real setup then passed end to end. Reviewer PASS after two fix rounds; leftovers in B4. Closed with the user's OK (2026-12-03).
 
 ### B3 — `ac.sock`: defence in depth
 - status: todo
@@ -692,6 +710,25 @@ Goal: nice-to-haves.
 - notes: user asked to log it (2026-11-28).
 
 ---
+
+
+### B4 — Setup check result can be forged by an API caller
+- status: todo
+- severity: minor
+- deps: B2
+- owner: implementer
+- affects: B2, T2.1, T4.7
+- files: core/src/ac/setup.rs, cli/src/ac.rs, docs/knowledge_base.md
+- kb: AC — local control options ("Implemented in B2", two-connection sub-bullets); Gotchas (What B2 does not stop)
+- design: -
+- repro: B2 fix-round-2 review (2026-12-03). `SetupCheck` has pub fields and derives Clone, and `read_device_info` returns the same type, so a caller can edit a report (e.g. set `key_status = FirstTrust`) and pass it to `provision_confirmed`, which sends the Wi-Fi password without the confirmation or the `check_key`/`check_uuid` policy. The status guard also accepts combinations `check_module` never produces (e.g. `Remembered` + `NewDevice`). Only our own code calls it today.
+- approach: (1) Make what `check_module` returns opaque (a `CheckedModule` only `check_module` can build, private fields + getters), require it in `provision_confirmed`, and give `read_device_info` its own report type; for uniffi this becomes an Object, not a Record. (2) Add a test where the mock module does not drop connection 1 and the hook waits for the module side to see EOF, proving our side closes phase 1 before asking. (3) Doc `Provisioned::check` as the phase-1 check; comment why a failed `setApInfo` send counts as not sent.
+- acceptance:
+  - [ ] `provision_confirmed` accepts only a value produced by `check_module` (compile-time; a doc/compile-fail or API test)
+  - [ ] `read_device_info` returns its own report type
+  - [ ] Test proves phase 1 is closed by us before the confirmation hook runs
+  - [ ] Both doc comments added; KB "Implemented in B2" updated
+- notes: user asked to log it before T2.1 (2026-12-03).
 
 ## Session log
 <!-- one line per finished task/session: date · task · outcome · commit -->
@@ -744,3 +781,4 @@ Goal: nice-to-haves.
 - 2026-11-27 · T1.7 done · router has no local-name option; hostname option (2) ruled out
 - 2026-11-28 · T1.8 done · own DNS responder (hickory-proto) for the one-time common.lgthinq.com lookup during setup; port 53 binds only on the wildcard address; router steps in the KB
 - 2026-11-28 · T1.9 done · real AC provisioned to the Mac (setup → serve, LG cert pinned D21, sslip hostname D22, MQTT 3.1); `controlz ac status|set` verified on the device; reboot test passed
+- 2026-12-03 · B2 done · setup checks the module's setup key before any byte (key list ships empty; first setup confirmed interactively with an optional sticker check, then the AC's uuid and key are remembered; `--new-device`, `--yes` only for the remembered AC), confirms between two connections, pinning window closes at first pin or 15 min, after-setup connect warning; device run passed

@@ -1,8 +1,14 @@
 //! `controlz ac ...`: clap glue over `controlz_core::ac`.
 //!
 //! `setup` provisions the module (or, with `--info-only`, only reads it) and
-//! continues as `serve`; `serve` runs the local cloud, the broker and the IPC
-//! socket in the foreground; `status` and `set` talk to that serve over IPC.
+//! continues as `serve`. It sends the Wi-Fi password only to a module whose
+//! setup key and uuid pass `controlz_core::ac::setup::ModuleTrust` (B2), and
+//! only after the user confirms on the terminal (`--yes` skips that only for
+//! the remembered AC with its remembered key). The question is asked with no
+//! connection to the module open (it drops idle ones); the password then goes
+//! over a new connection that must show the confirmed key and uuid. `serve`
+//! runs the local cloud, the broker and the IPC socket in the foreground;
+//! `status` and `set` talk to that serve over IPC.
 //! With `--dns`, `setup` and `serve` also run the provisioning DNS fallback
 //! (`controlz_core::ac::dns`) for as long as they run.
 
@@ -17,12 +23,17 @@ use clap::{Args, Parser, Subcommand};
 use controlz_core::ac::cloud::{API_PORT, CloudConfig, MQTT_PORT};
 use controlz_core::ac::controller::{AcChange, AcController, AcStatus, Milestone, ServeConfig};
 use controlz_core::ac::dns::{self, DnsConfig, DnsServer, NameRule};
-use controlz_core::ac::mqtt::Pinning;
+use controlz_core::ac::mqtt::{PIN_WINDOW, Pinning};
 use controlz_core::ac::pki::{ModulePins, Pki};
-use controlz_core::ac::setup::{self, DeviceInfo, ProvisionRequest, Release};
+use controlz_core::ac::setup::{
+    self, CONFIRM_TIMEOUT, DeviceInfo, KeyStatus, ModuleTrust, ProvisionError, ProvisionRequest,
+    Release, SetupCheck, UuidStatus,
+};
+use controlz_core::ac::tls::short_sha256;
 use controlz_core::ac::tlv::{AcMode, AcState, ComfortOffset, FanSpeed, TargetTemp};
-use controlz_core::{Config, Secret};
+use controlz_core::{Config, ControlError, Secret};
 use tokio::net::UnixListener;
+use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::ac_ipc;
@@ -44,6 +55,7 @@ pub enum AcCmd {
 }
 
 #[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)] // independent clap flags
 pub struct SetupArgs {
     /// Only read the module's device info; sends nothing that provisions it
     #[arg(long)]
@@ -69,6 +81,15 @@ pub struct SetupArgs {
     hostname: String,
     #[command(flatten)]
     dns: DnsArgs,
+    /// Set up a different AC than the remembered one (or the same AC with a
+    /// new setup key); you confirm its key, which replaces the remembered
+    /// uuid and key
+    #[arg(long, conflicts_with = "yes")]
+    new_device: bool,
+    /// Send the Wi-Fi password without asking (for scripts): only to the
+    /// remembered AC with its remembered setup key; a first setup is refused
+    #[arg(long)]
+    yes: bool,
 }
 
 #[derive(Debug, Default, Args)]
@@ -222,15 +243,29 @@ fn runtime() -> Result<tokio::runtime::Runtime, Error> {
 
 fn run_setup(args: &SetupArgs) -> Result<(), Error> {
     if args.info_only {
-        let info =
-            runtime()?.block_on(setup::read_device_info(&args.host, args.port, args.init))?;
-        print!("{}", render(&info, args.show_ids));
+        // Reads the remembered AC only to rate the module; remembers nothing.
+        let cfg = Config::load_from(&Config::default_path()?)?;
+        let trust = ModuleTrust::new(cfg.remembered_module())?;
+        let check = runtime()?.block_on(setup::read_device_info(
+            &args.host, args.port, args.init, &trust,
+        ))?;
+        print!("{}", render(&check.info, args.show_ids));
+        print!("{}", render_checks(&check));
         return Ok(());
     }
     let ssid = args
         .ssid
         .as_deref()
         .ok_or("--ssid is required for a full setup")?;
+    // Before anything else (stdin, PKI, the module): the confirmation
+    // prompts need a terminal. Its reader starts now, so whatever is typed
+    // before the module is shown is read here and discarded before each
+    // question (`Prompter::discard_typed_ahead`).
+    let prompter = if args.yes {
+        None
+    } else {
+        Some(Prompter::on_tty(open_tty()?)?)
+    };
     let path = Config::default_path()?;
     let mut cfg = Config::load_from(&path)?;
     let bind = configured_bind(&cfg)?;
@@ -258,45 +293,41 @@ fn run_setup(args: &SetupArgs) -> Result<(), Error> {
         password: read_password_from_stdin()?,
         init: args.init,
     };
+    // With --yes, a first setup is refused before any byte is sent.
+    let trust = ModuleTrust {
+        new_device: args.new_device,
+        unattended: args.yes,
+        ..ModuleTrust::new(cfg.remembered_module())?
+    };
     // The host is this Mac's IP (or derived from it): keep it off the screen.
     println!(
         "setup: provisioning the module (hostname strategy: {})",
         args.hostname
     );
     let mut saved = false;
-    let save = |info: &DeviceInfo| {
-        let uuid = info.uuid.as_deref().unwrap_or_default();
-        cfg.set("ac.uuid", uuid)?;
-        cfg.set("ac.host", &host)?;
-        cfg.save_to(&path)?;
-        saved = true;
-        println!("setup: ac.uuid and ac.host saved");
-        Ok(())
-    };
-    let done = match runtime.block_on(setup::provision(&args.host, args.port, &request, save)) {
-        Ok(done) => done,
-        Err(e) if saved => {
-            return Err(format!(
-                "{e}\nsetup: ac.uuid and ac.host were saved; if the AC left its LG hotspot, \
-                 rejoin the home Wi-Fi and run `controlz ac serve --pin`"
-            )
-            .into());
+    let confirm = {
+        let (cfg, saved, host, path) = (&mut cfg, &mut saved, &host, &path);
+        move |check: SetupCheck| async move {
+            let answer = confirm_setup(&check, prompter);
+            let confirmed = confirm_and_remember(&check, answer, cfg, path, host).await?;
+            *saved = confirmed;
+            Ok(confirmed)
         }
-        Err(e) => return Err(e.into()),
     };
-    let uuid = done
-        .info
-        .uuid
-        .clone()
-        .ok_or("getDeviceInfo returned no uuid")?;
+    let provisioned = runtime.block_on(setup::provision(
+        &args.host, args.port, &request, &trust, confirm,
+    ));
+    let done = provisioned.map_err(|e| setup_failure(&e, saved))?;
+    let info = &done.check.info;
+    let uuid = info.uuid.clone().ok_or("getDeviceInfo returned no uuid")?;
     match &done.release {
         Release::Acknowledged => {
-            println!("setup: {} provisioned and released", done.info.model_name);
+            println!("setup: {} provisioned and released", info.model_name);
         }
         Release::NoReply { reason } => println!(
             "setup: {} got the Wi-Fi settings; no confirmation ({reason}), \
              assuming it left its hotspot",
-            done.info.model_name
+            info.model_name
         ),
     }
     println!(
@@ -305,9 +336,355 @@ fn run_setup(args: &SetupArgs) -> Result<(), Error> {
     );
     runtime.block_on(wait_for_address(bind, ADDRESS_WAIT))?;
     println!("setup: ac.bind is up; serving");
-    // A setup is always a pinning window (D21).
-    let config = serve_config(bind, host, &pki_dir, true);
-    runtime.block_on(serve(config, pki, uuid, listener))
+    // A setup is always a pinning window (D21), closed after the first pin
+    // or PIN_WINDOW (B2).
+    let config = serve_config(bind, host, &pki_dir, Some(PIN_WINDOW));
+    runtime.block_on(serve(config, pki, uuid, listener, Some(PIN_WINDOW)))
+}
+
+/// The error `setup` reports, with what to do next. `saved` means the user
+/// confirmed and the module is remembered. Only once the Wi-Fi settings were
+/// sent may the AC have left its hotspot; before that (a phase-3 refusal, a
+/// failed reconnect, a refused `setCertInfo`) it got no password and stays
+/// unprovisioned, so the setup is simply run again from setup mode.
+fn setup_failure(e: &ProvisionError, saved: bool) -> String {
+    if e.wifi_sent {
+        format!(
+            "{e}\nsetup: the Wi-Fi settings were sent and ac.uuid and ac.host were saved; if \
+             the AC left its LG hotspot, rejoin the home Wi-Fi and run `controlz ac serve --pin`"
+        )
+    } else if saved {
+        format!(
+            "{e}\nsetup: the Wi-Fi password was not sent. The module is remembered (ac.uuid, \
+             ac.host and its setup key were saved): put the AC back in setup mode, join its LG \
+             hotspot again and re-run the setup (--yes works now)"
+        )
+    } else {
+        e.to_string()
+    }
+}
+
+/// The confirmation hook of `setup`: awaits `answer` and, only on a yes,
+/// remembers the module (uuid, setup key) and `ac.host` in `cfg` and saves it
+/// to `path`. `Ok(true)` means confirmed and saved; on a no, nothing changes.
+async fn confirm_and_remember(
+    check: &SetupCheck,
+    answer: impl Future<Output = Result<bool, ControlError>>,
+    cfg: &mut Config,
+    path: &Path,
+    host: &str,
+) -> Result<bool, ControlError> {
+    if !answer.await? {
+        return Ok(false);
+    }
+    // Only now: what is remembered is what the user confirmed.
+    let module = check.to_remember().ok_or_else(|| ControlError::Device {
+        message: "getDeviceInfo returned no uuid".to_owned(),
+    })?;
+    cfg.remember_module(&module)?;
+    cfg.set("ac.host", host)?;
+    cfg.save_to(path)?;
+    println!("setup: ac.uuid, ac.host and the setup key saved");
+    Ok(true)
+}
+
+/// Opens the controlling terminal for the confirmation prompts (stdin
+/// carries the password).
+fn open_tty() -> Result<std::fs::File, Error> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .map_err(|_| {
+            "no terminal for the confirmation prompt; run setup in a terminal (a first setup \
+             can't be confirmed with --yes)"
+                .into()
+        })
+}
+
+/// Line-based prompts on a terminal: writes to `writer`, reads answers from
+/// one blocking reader thread through a line channel, so the core's
+/// confirmation timeout can abandon a pending read.
+///
+/// The thread starts before the module is contacted; lines typed before a
+/// question is shown sit in the channel and are discarded, so typed-ahead
+/// input can't answer a question the user hasn't read (B2).
+struct Prompter<W> {
+    lines: tokio::sync::mpsc::UnboundedReceiver<String>,
+    writer: W,
+}
+
+impl Prompter<std::fs::File> {
+    /// Prompts on `tty` (both directions).
+    fn on_tty(tty: std::fs::File) -> std::io::Result<Self> {
+        let reader = tty.try_clone()?;
+        Ok(Self::new(reader, tty))
+    }
+}
+
+impl<W: std::io::Write> Prompter<W> {
+    /// Starts the reader thread on `reader`; it stops at EOF, on a read error
+    /// or once the prompter is dropped (after its next line).
+    fn new<R: std::io::Read + Send + 'static>(reader: R, writer: W) -> Self {
+        let (tx, lines) = tokio::sync::mpsc::unbounded_channel();
+        std::thread::spawn(move || {
+            let mut reader = std::io::BufReader::new(reader);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(1..) if tx.send(line).is_ok() => {}
+                    _ => break,
+                }
+            }
+        });
+        Self { lines, writer }
+    }
+
+    /// Writes `text` as is.
+    fn say(&mut self, text: &str) -> std::io::Result<()> {
+        self.writer.write_all(text.as_bytes())?;
+        self.writer.flush()
+    }
+
+    /// Drops every line typed so far, without waiting.
+    fn discard_typed_ahead(&mut self) {
+        while self.lines.try_recv().is_ok() {}
+    }
+
+    /// Writes `prompt` and waits for one line typed after it; `None` at EOF.
+    async fn ask(&mut self, prompt: &str) -> std::io::Result<Option<String>> {
+        self.discard_typed_ahead();
+        self.say(prompt)?;
+        Ok(self.lines.recv().await)
+    }
+}
+
+/// Why the setup stopped on a "no" to the sticker check. Holds no MAC
+/// characters.
+const STICKER_MISMATCH: &str = "setup: stopped: the module doesn't match your AC's sticker, so \
+                                this may not be your AC. The Wi-Fi password was not sent.";
+
+/// Shows what was found and asks on `prompter` (the terminal) whether to send
+/// the Wi-Fi password, after the sticker check; without a prompter
+/// (`--yes`), only prints it and confirms, asking nothing.
+///
+/// The sticker check shows the last 4 characters of the module's MAC (the
+/// uuid tail, [`setup::mac_tail`]) on the prompter only: never on stdout, in
+/// logs, the config or an error. "y", "yes" or Enter continue; "n" or "no"
+/// stop with [`STICKER_MISMATCH`]; anything else or EOF declines.
+async fn confirm_setup<W: std::io::Write>(
+    check: &SetupCheck,
+    prompter: Option<Prompter<W>>,
+) -> Result<bool, ControlError> {
+    let text = confirmation_text(check);
+    let Some(mut prompter) = prompter else {
+        print!("{text}");
+        println!("setup: --yes given; sending the Wi-Fi password");
+        return Ok(true);
+    };
+    let prompt_failed = |e: std::io::Error| ControlError::Invalid {
+        message: format!("setup: confirmation prompt: {e}"),
+    };
+    prompter.say(&text).map_err(prompt_failed)?;
+    prompter.discard_typed_ahead();
+    match check.info.uuid.as_deref().and_then(setup::mac_tail) {
+        Some(tail) => {
+            let answer = prompter
+                .ask(&sticker_question(&tail))
+                .await
+                .map_err(prompt_failed)?;
+            match sticker_answer(answer.as_deref()) {
+                Some(true) => {}
+                Some(false) => {
+                    return Err(ControlError::Invalid {
+                        message: STICKER_MISMATCH.to_owned(),
+                    });
+                }
+                None => return Ok(false),
+            }
+        }
+        None => prompter
+            .say(
+                "setup: note: this module's uuid doesn't end in a MAC address, so there is no \
+                 sticker check\n",
+            )
+            .map_err(prompt_failed)?,
+    }
+    let answer = prompter.ask(&question()).await.map_err(prompt_failed)?;
+    Ok(answer.as_deref().is_some_and(is_yes))
+}
+
+/// The sticker check question (B2); `tail` goes to the terminal only.
+fn sticker_question(tail: &str) -> String {
+    format!("Does the sticker on your AC's Wi-Fi module end in …{tail}? [y/n/Enter to skip] ")
+}
+
+/// The sticker answer: `Some(true)` continues (y, yes, Enter), `Some(false)`
+/// is a mismatch (n, no), `None` (anything else, or EOF) declines.
+fn sticker_answer(line: Option<&str>) -> Option<bool> {
+    let answer = line?.trim();
+    if answer.is_empty() || is_yes(answer) {
+        Some(true)
+    } else if answer.eq_ignore_ascii_case("n") || answer.eq_ignore_ascii_case("no") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The yes/no question after [`confirmation_text`] and the sticker check.
+fn question() -> String {
+    format!(
+        "Send the Wi-Fi password to this module? [y/N] ({} min) ",
+        CONFIRM_TIMEOUT.as_secs() / 60
+    )
+}
+
+fn is_yes(answer: &str) -> bool {
+    let answer = answer.trim();
+    answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes")
+}
+
+/// The warning shown before a setup key is trusted for the first time.
+fn first_trust_warning(new_device: bool, cert_sha256: &str) -> String {
+    let what = if new_device {
+        "new device (--new-device)"
+    } else {
+        "first setup of this AC"
+    };
+    format!(
+        "setup: {what}: its setup key isn't known yet (cert sha256 {}).\n  Continue only if you \
+         are next to your AC and its \"LG…\" hotspot appeared\n  right after you put it in \
+         setup mode. If you confirm, this key is remembered,\n  and later setups must show the \
+         same key.\n\n",
+        short_sha256(cert_sha256)
+    )
+}
+
+/// What the user confirms: the first-trust warning if any, then model,
+/// masked uuid and both statuses (never the SSID, the host or the MAC tail).
+fn confirmation_text(check: &SetupCheck) -> String {
+    let mut out = String::new();
+    if let KeyStatus::FirstTrust { new_device } = check.key_status {
+        out.push_str(&first_trust_warning(
+            new_device,
+            &check.setup_key.cert_sha256,
+        ));
+    }
+    let uuid = check
+        .info
+        .uuid
+        .as_deref()
+        .map_or_else(|| "(missing)".to_owned(), setup::mask_uuid);
+    let uuid_status = match check.uuid_status {
+        UuidStatus::Matches => "matches the remembered AC",
+        UuidStatus::FirstSetup => "first setup",
+        UuidStatus::NewDevice => "new device",
+        UuidStatus::Differs => "DIFFERS from the remembered AC",
+        UuidStatus::Missing => "missing",
+    };
+    let key_status = match &check.key_status {
+        KeyStatus::Listed { family } => format!("listed ({family}), not remembered yet"),
+        KeyStatus::Remembered => "remembered for this AC".to_owned(),
+        KeyStatus::FirstTrust { new_device: false } => "trusted now (first setup)".to_owned(),
+        KeyStatus::FirstTrust { new_device: true } => "trusted now (new device)".to_owned(),
+        KeyStatus::NotRemembered => "not remembered yet".to_owned(),
+        KeyStatus::Changed => "CHANGED".to_owned(),
+    };
+    let _ = writeln!(out, "setup: module found");
+    let _ = writeln!(out, "  model: {}", check.info.model_name);
+    let _ = writeln!(out, "  uuid: {uuid} ({uuid_status})");
+    let _ = writeln!(out, "  setup key: {key_status}");
+    out
+}
+
+/// `--info-only`: how the module rates against the remembered AC.
+fn render_checks(check: &SetupCheck) -> String {
+    let hex = &check.setup_key.cert_sha256;
+    let key = match &check.key_status {
+        KeyStatus::Listed { family } => format!(
+            "listed ({family}), not remembered yet; a full setup asks you to confirm it (cert \
+             sha256 {})",
+            short_sha256(hex)
+        ),
+        KeyStatus::Remembered => "remembered for this AC".to_owned(),
+        KeyStatus::FirstTrust { .. } => "trusted now".to_owned(),
+        KeyStatus::NotRemembered => format!(
+            "not remembered yet; a full setup asks you to confirm it (cert sha256 {})",
+            short_sha256(hex)
+        ),
+        KeyStatus::Changed => format!(
+            "DIFFERS from the one remembered for this AC (cert sha256 {}); a full setup \
+             refuses it without --new-device",
+            short_sha256(hex)
+        ),
+    };
+    let uuid = match check.uuid_status {
+        UuidStatus::Matches => "matches the remembered AC",
+        UuidStatus::FirstSetup => "first setup (no AC remembered)",
+        UuidStatus::NewDevice => "new device",
+        UuidStatus::Differs => {
+            "DIFFERS from the remembered AC; a full setup refuses it without --new-device"
+        }
+        UuidStatus::Missing => "missing",
+    };
+    format!("setup key: {key}\nuuid check: {uuid}\n")
+}
+
+/// The after-setup warning when the AC did not connect within `limit`.
+fn no_connect_warning(limit: Duration) -> String {
+    format!(
+        "setup: WARNING: the AC has not connected to this Mac within {} min. If it never \
+         joined your Wi-Fi, the device that received the Wi-Fi password may not have been your \
+         AC: change your Wi-Fi password. If the AC is on your network, check the router steps; \
+         to pin it later run `controlz ac serve --pin`.",
+        limit.as_secs() / 60
+    )
+}
+
+/// Whether the AC connected within `limit`. The broker accepts only the
+/// clientId saved at setup, so a connect is the AC that got the Wi-Fi
+/// password.
+///
+/// Any milestone that needs an accepted MQTT session counts (`MqttConnected`
+/// and what follows it). `is_connected` reads the controller's snapshot:
+/// once before waiting (a connect before `milestones` was subscribed) and
+/// after the receiver lagged (the connect may be among the lost events).
+async fn connected_within<F, Fut>(
+    mut milestones: broadcast::Receiver<Milestone>,
+    is_connected: F,
+    limit: Duration,
+) -> bool
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let connected = async {
+        if is_connected().await {
+            return true;
+        }
+        loop {
+            match milestones.recv().await {
+                Ok(
+                    Milestone::MqttConnected
+                    | Milestone::Provisioned(_)
+                    | Milestone::State(_)
+                    | Milestone::MqttDisconnected,
+                )
+                // Closed: the serve loop reports the stop; no warning on top.
+                | Err(RecvError::Closed) => return true,
+                Err(RecvError::Lagged(_)) => {
+                    if is_connected().await {
+                        return true;
+                    }
+                }
+                Ok(_) => {}
+            }
+        }
+    };
+    tokio::time::timeout(limit, connected)
+        .await
+        .unwrap_or(false)
 }
 
 fn configured_bind(cfg: &Config) -> Result<IpAddr, Error> {
@@ -412,21 +789,27 @@ fn run_serve(args: &ServeArgs) -> Result<(), Error> {
     let _dns = start_dns(&runtime, dns_config.as_ref(), RouterSteps::Serve)?;
     let window = pin_window(args);
     let config = serve_config(bind, host, &pki_dir, window);
-    runtime.block_on(serve(config, pki, uuid, listener))
+    runtime.block_on(serve(config, pki, uuid, listener, None))
 }
 
-/// Whether `serve` may pin a module certificate we did not issue (D21):
-/// with `--pin`, or with `--dns` (a provisioning session).
-fn pin_window(args: &ServeArgs) -> bool {
-    args.pin || args.dns.dns
+/// How long `serve` may pin a module certificate we did not issue (D21):
+/// [`PIN_WINDOW`] with `--pin`, or with `--dns` (a provisioning session).
+fn pin_window(args: &ServeArgs) -> Option<Duration> {
+    (args.pin || args.dns.dns).then_some(PIN_WINDOW)
 }
 
 /// The production serve config with module pins in `pki_dir` (D21).
-fn serve_config(bind: IpAddr, host: String, pki_dir: &Path, window: bool) -> ServeConfig {
-    if window {
+fn serve_config(
+    bind: IpAddr,
+    host: String,
+    pki_dir: &Path,
+    window: Option<Duration>,
+) -> ServeConfig {
+    if let Some(window) = window {
         println!(
-            "serve: pinning window open: an AC with its own (LG) client certificate gets its \
-             key pinned on its first connect"
+            "serve: pinning window open for {} min: an AC with its own (LG) client certificate \
+             gets its key pinned on its first connect; the window closes after that pin",
+            window.as_secs() / 60
         );
     }
     let mut config = ServeConfig::new(bind, host);
@@ -517,15 +900,30 @@ fn router_steps(steps: RouterSteps) -> String {
 }
 
 /// Runs the controller and serves IPC on `listener` until the process is
-/// stopped.
+/// stopped. With `expect_connect`, warns once if the AC has not connected
+/// within that time (after setup, B2); serving continues either way.
 async fn serve(
     config: ServeConfig,
     pki: Pki,
     uuid: String,
     listener: UnixListener,
+    expect_connect: Option<Duration>,
 ) -> Result<(), Error> {
     let controller = Arc::new(AcController::start(&config, &pki, &uuid).await?);
     let mut milestones = controller.milestones();
+    if let Some(limit) = expect_connect {
+        let watch = controller.milestones();
+        let snapshot = Arc::clone(&controller);
+        let is_connected = move || {
+            let controller = Arc::clone(&snapshot);
+            async move { controller.status().await.is_ok_and(|s| s.connected) }
+        };
+        tokio::spawn(async move {
+            if !connected_within(watch, is_connected, limit).await {
+                println!("{}", no_connect_warning(limit));
+            }
+        });
+    }
     let start = Instant::now();
     println!(
         "serve: HTTPS :{API_PORT}, MQTT :{MQTT_PORT} on ac.bind, advertising ac.host; \
@@ -739,9 +1137,606 @@ mod tests {
             ssid: None,
             hostname: "ip".to_owned(),
             dns: DnsArgs::default(),
+            new_device: false,
+            yes: false,
         };
         let err = run_setup(&args).unwrap_err();
         assert!(err.to_string().contains("--ssid"), "{err}");
+    }
+
+    fn check(key_status: KeyStatus, uuid_status: UuidStatus) -> SetupCheck {
+        SetupCheck {
+            info: info(),
+            setup_key: controlz_core::ac::tls::CertFingerprints {
+                cert_sha256: "ab".repeat(32),
+                spki_sha256: "cd".repeat(32),
+            },
+            key_status,
+            uuid_status,
+        }
+    }
+
+    const FIRST: KeyStatus = KeyStatus::FirstTrust { new_device: false };
+
+    /// A fake uuid whose last 12 characters look like a MAC (tail `7F3A`).
+    const STICKER_UUID: &str = "00000000-0000-0000-0000-0000feed7f3a";
+
+    /// A first-setup check of a module whose uuid has a MAC tail.
+    fn sticker_check() -> SetupCheck {
+        let mut check = check(FIRST, UuidStatus::FirstSetup);
+        check.info.uuid = Some(STICKER_UUID.to_owned());
+        check
+    }
+
+    fn setup_args(args: &[&str]) -> Result<SetupArgs, clap::Error> {
+        let mut all = vec!["setup", "--host", "h.test", "--ssid", "s"];
+        all.extend_from_slice(args);
+        match parse_ac(&all)? {
+            AcCmd::Setup(setup) => Ok(setup),
+            other => panic!("not setup: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn setup_trust_flags_parse() {
+        let plain = setup_args(&[]).unwrap();
+        assert!(!plain.new_device && !plain.yes);
+        assert!(setup_args(&["--new-device"]).unwrap().new_device);
+        assert!(setup_args(&["--yes"]).unwrap().yes);
+        // --yes can't confirm a new device.
+        let err = setup_args(&["--yes", "--new-device"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        // The explicit trust flag is gone: the terminal "y" is the trust.
+        let err = setup_args(&["--trust-new-module-key"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+    }
+
+    #[test]
+    fn confirmation_text_first_setup() {
+        assert_eq!(
+            confirmation_text(&check(FIRST, UuidStatus::FirstSetup)),
+            "setup: first setup of this AC: its setup key isn't known yet (cert sha256 \
+             abababababababab…).\n  Continue only if you are next to your AC and its \"LG…\" \
+             hotspot appeared\n  right after you put it in setup mode. If you confirm, this key \
+             is remembered,\n  and later setups must show the same key.\n\nsetup: module \
+             found\n  model: RAC_000000_WW\n  uuid: 0000… (first setup)\n  setup key: trusted \
+             now (first setup)\n"
+        );
+    }
+
+    #[test]
+    fn confirmation_text_new_device() {
+        assert_eq!(
+            confirmation_text(&check(
+                KeyStatus::FirstTrust { new_device: true },
+                UuidStatus::NewDevice
+            )),
+            "setup: new device (--new-device): its setup key isn't known yet (cert sha256 \
+             abababababababab…).\n  Continue only if you are next to your AC and its \"LG…\" \
+             hotspot appeared\n  right after you put it in setup mode. If you confirm, this key \
+             is remembered,\n  and later setups must show the same key.\n\nsetup: module \
+             found\n  model: RAC_000000_WW\n  uuid: 0000… (new device)\n  setup key: trusted \
+             now (new device)\n"
+        );
+    }
+
+    #[test]
+    fn confirmation_text_remembered() {
+        let text = confirmation_text(&check(KeyStatus::Remembered, UuidStatus::Matches));
+        assert_eq!(
+            text,
+            "setup: module found\n  model: RAC_000000_WW\n  uuid: 0000… (matches the remembered \
+             AC)\n  setup key: remembered for this AC\n"
+        );
+        assert_eq!(
+            question(),
+            "Send the Wi-Fi password to this module? [y/N] (2 min) "
+        );
+        // Never the full uuid, the MAC tail or wording about "known" LG keys.
+        for check in [
+            check(KeyStatus::Remembered, UuidStatus::Matches),
+            check(FIRST, UuidStatus::FirstSetup),
+            sticker_check(),
+        ] {
+            let text = confirmation_text(&check);
+            assert!(!text.contains(FAKE_UUID) && !text.contains(STICKER_UUID));
+            assert!(!text.contains("7F3A") && !text.contains("7f3a"), "{text}");
+            assert!(!text.contains("known LG"), "{text}");
+        }
+    }
+
+    #[test]
+    fn info_only_reports_key_and_uuid_checks() {
+        let text = render_checks(&check(KeyStatus::NotRemembered, UuidStatus::FirstSetup));
+        assert_eq!(
+            text,
+            "setup key: not remembered yet; a full setup asks you to confirm it (cert sha256 \
+             abababababababab…)\nuuid check: first setup (no AC remembered)\n"
+        );
+        let text = render_checks(&check(KeyStatus::Changed, UuidStatus::Differs));
+        assert!(text.contains("DIFFERS from the one remembered"), "{text}");
+        assert!(text.contains("uuid check: DIFFERS"), "{text}");
+        assert!(!text.contains(FAKE_UUID), "{text}");
+        let text = render_checks(&check(
+            KeyStatus::Listed {
+                family: "Fake family".to_owned(),
+            },
+            UuidStatus::FirstSetup,
+        ));
+        assert!(
+            text.starts_with(
+                "setup key: listed (Fake family), not remembered yet; a full setup asks you to \
+                 confirm it"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn only_y_or_yes_confirms() {
+        for yes in ["y", "Y", "yes", "YES", " yes \n", "y\r\n"] {
+            assert!(is_yes(yes), "{yes:?}");
+        }
+        for no in ["", "n", "no", "yess", "ye", "y y", "ok"] {
+            assert!(!is_yes(no), "{no:?}");
+        }
+    }
+
+    #[test]
+    fn setup_failure_hint_depends_on_whether_the_password_went_out() {
+        let failure = |message: &str, wifi_sent| ProvisionError {
+            error: ControlError::Device {
+                message: message.to_owned(),
+            },
+            wifi_sent,
+        };
+        // Refused or unreachable on the second connection: not sent.
+        let refused = failure("setup: refused: the module changed", false);
+        let text = setup_failure(&refused, true);
+        assert!(
+            text.starts_with("Device returned an error: setup: refused: the module changed\n"),
+            "{text}"
+        );
+        assert!(text.contains("the Wi-Fi password was not sent"), "{text}");
+        assert!(text.contains("put the AC back in setup mode"), "{text}");
+        assert!(text.contains("--yes works now"), "{text}");
+        assert!(!text.contains("serve --pin"), "{text}");
+        // Sent, then refused: the AC may have left its hotspot.
+        let sent = failure("setup: the module refused setApInfo", true);
+        let text = setup_failure(&sent, true);
+        assert!(text.contains("the Wi-Fi settings were sent"), "{text}");
+        assert!(
+            text.contains("rejoin the home Wi-Fi and run `controlz ac serve --pin`"),
+            "{text}"
+        );
+        assert!(!text.contains("setup mode"), "{text}");
+        // Not confirmed: nothing saved, nothing to add.
+        let declined = failure("setup: not confirmed", false);
+        assert_eq!(
+            setup_failure(&declined, false),
+            "Device returned an error: setup: not confirmed"
+        );
+    }
+
+    #[test]
+    fn sticker_answers() {
+        for go_on in ["y\n", "Yes\n", "\n", "  \r\n"] {
+            assert_eq!(sticker_answer(Some(go_on)), Some(true), "{go_on:?}");
+        }
+        for mismatch in ["n\n", "NO\n", " no \n"] {
+            assert_eq!(sticker_answer(Some(mismatch)), Some(false), "{mismatch:?}");
+        }
+        for other in ["maybe\n", "7f3a\n", "nope\n"] {
+            assert_eq!(sticker_answer(Some(other)), None, "{other:?}");
+        }
+        assert_eq!(sticker_answer(None), None, "EOF");
+    }
+
+    /// A scripted terminal: what is written to it is recorded, and each
+    /// prompt (output not ending in a newline) makes the user type the next
+    /// answer. Once the answers run out the user's side closes (EOF).
+    struct ScriptedTty {
+        shown: Vec<u8>,
+        user: Option<std::os::unix::net::UnixStream>,
+        answers: std::collections::VecDeque<String>,
+    }
+
+    impl std::io::Write for ScriptedTty {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.shown.extend_from_slice(buf);
+            if buf.last().is_some_and(|b| *b != b'\n')
+                && let Some(user) = &mut self.user
+            {
+                if let Some(answer) = self.answers.pop_front() {
+                    user.write_all(answer.as_bytes())?;
+                }
+                if self.answers.is_empty() {
+                    self.user = None;
+                }
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Runs the interactive confirmation of `check` on a terminal where
+    /// `ahead` was typed before anything was shown and each line of
+    /// `answers` is typed after the next prompt; returns the answer and what
+    /// the terminal showed. Goes through the real reader thread.
+    async fn typed_after(
+        check: &SetupCheck,
+        ahead: &str,
+        answers: &str,
+    ) -> (Result<bool, ControlError>, String) {
+        use std::io::Write as _;
+        let (term, mut user) = std::os::unix::net::UnixStream::pair().unwrap();
+        user.write_all(ahead.as_bytes()).unwrap();
+        let answers: std::collections::VecDeque<String> =
+            answers.split_inclusive('\n').map(str::to_owned).collect();
+        let mut tty = ScriptedTty {
+            shown: Vec::new(),
+            user: (!answers.is_empty()).then_some(user),
+            answers,
+        };
+        let prompter = Prompter::new(term, &mut tty);
+        // As in `run_setup`, the reader is running (and has read the typed-
+        // ahead lines) before the module is shown.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let ahead_lines = ahead.split_inclusive('\n').count();
+        while prompter.lines.len() < ahead_lines {
+            assert!(Instant::now() < deadline, "typed-ahead lines not read");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let answer = confirm_setup(check, Some(prompter)).await;
+        (answer, String::from_utf8(tty.shown).unwrap())
+    }
+
+    /// [`typed_after`] with nothing typed ahead.
+    async fn typed(check: &SetupCheck, input: &str) -> (Result<bool, ControlError>, String) {
+        typed_after(check, "", input).await
+    }
+
+    #[tokio::test]
+    async fn typed_ahead_lines_are_ignored() {
+        let check = sticker_check();
+        // "y" twice before the warning was shown confirms nothing: the
+        // questions then get EOF and decline.
+        for ahead in ["y\ny\n", "\ny\n", "yes\nyes\nyes\n"] {
+            let (answer, shown) = typed_after(&check, ahead, "").await;
+            assert!(!answer.unwrap(), "{ahead:?}");
+            assert!(shown.starts_with(&confirmation_text(&check)), "{shown}");
+        }
+        // A typed-ahead "n" neither stops the setup nor answers a question;
+        // only the answers typed after each prompt count.
+        let (answer, shown) = typed_after(&check, "n\nn\n", "\ny\n").await;
+        assert!(answer.unwrap());
+        assert!(shown.ends_with(&question()), "{shown}");
+        let (answer, _) = typed_after(&check, "y\ny\n", "\nn\n").await;
+        assert!(!answer.unwrap());
+        // Same without the sticker check.
+        let mut no_tail = check.clone();
+        no_tail.info.uuid = Some("not-a-mac-uuid".to_owned());
+        let (answer, _) = typed_after(&no_tail, "y\n", "").await;
+        assert!(!answer.unwrap());
+    }
+
+    const STICKER_QUESTION: &str =
+        "Does the sticker on your AC's Wi-Fi module end in …7F3A? [y/n/Enter to skip] ";
+
+    #[tokio::test]
+    async fn sticker_y_continues() {
+        let check = sticker_check();
+        let (answer, shown) = typed(&check, "y\ny\n").await;
+        assert!(answer.unwrap());
+        assert_eq!(
+            shown,
+            format!(
+                "{}{STICKER_QUESTION}{}",
+                confirmation_text(&check),
+                question()
+            )
+        );
+        // The sticker "y" alone does not send the password.
+        let (answer, shown) = typed(&check, "y\nn\n").await;
+        assert!(!answer.unwrap());
+        assert!(shown.ends_with(&question()), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn sticker_enter_skips() {
+        let (answer, shown) = typed(&sticker_check(), "\nyes\n").await;
+        assert!(answer.unwrap());
+        assert!(shown.contains(STICKER_QUESTION), "{shown}");
+        assert!(shown.ends_with(&question()), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn sticker_no_aborts_before_ap_info() {
+        // The hook fails, so the core sends nothing more (core test
+        // `failing_callback_stops_before_set_cert_info`): no setCertInfo, no
+        // setApInfo. The password question is never asked.
+        for no in ["n\n", "No\n"] {
+            let (answer, shown) = typed(&sticker_check(), no).await;
+            let err = answer.unwrap_err();
+            assert!(matches!(err, ControlError::Invalid { .. }), "{err:?}");
+            assert_eq!(
+                err.to_string(),
+                format!("Invalid input: {STICKER_MISMATCH}")
+            );
+            assert!(shown.ends_with(STICKER_QUESTION), "{shown}");
+            assert!(!shown.contains("Send the Wi-Fi password"), "{shown}");
+        }
+        assert_eq!(
+            STICKER_MISMATCH,
+            "setup: stopped: the module doesn't match your AC's sticker, so this may not be \
+             your AC. The Wi-Fi password was not sent."
+        );
+        // Anything else, or EOF, declines without the password question.
+        for other in ["maybe\n", ""] {
+            let (answer, shown) = typed(&sticker_check(), other).await;
+            assert!(!answer.unwrap(), "{other:?}");
+            assert!(!shown.contains("Send the Wi-Fi password"), "{shown}");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_mac_tail_skips_the_sticker_check_with_a_note() {
+        let mut check = check(FIRST, UuidStatus::FirstSetup);
+        check.info.uuid = Some("not-a-mac-uuid".to_owned());
+        let (answer, shown) = typed(&check, "y\n").await;
+        assert!(answer.unwrap());
+        assert!(!shown.contains("sticker on your AC"), "{shown}");
+        assert!(
+            shown.contains("doesn't end in a MAC address, so there is no sticker check\n"),
+            "{shown}"
+        );
+        assert!(shown.ends_with(&question()), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn the_password_waits_for_a_yes() {
+        let check = sticker_check();
+        assert!(typed(&check, "\ny\n").await.0.unwrap());
+        assert!(typed(&check, "\nYes\n").await.0.unwrap());
+        for no in ["\nn\n", "\n\n", "\n", ""] {
+            assert!(!typed(&check, no).await.0.unwrap(), "{no:?}: EOF declines");
+        }
+    }
+
+    #[tokio::test]
+    async fn yes_does_not_ask_the_sticker() {
+        // --yes: no prompter, so nothing is asked and the tail is not shown
+        // (the core accepts --yes only for the remembered AC).
+        let mut check = check(KeyStatus::Remembered, UuidStatus::Matches);
+        check.info.uuid = Some(STICKER_UUID.to_owned());
+        assert!(
+            confirm_setup::<Vec<u8>>(&check, None).await.unwrap(),
+            "confirmed without a prompt"
+        );
+        let printed = confirmation_text(&check);
+        assert!(!printed.contains("7F3A") && !printed.contains("sticker"));
+    }
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn setup_key_is_shown_only_as_a_prefix() {
+        let statuses = [
+            KeyStatus::Listed {
+                family: "Fake family".to_owned(),
+            },
+            KeyStatus::Remembered,
+            FIRST,
+            KeyStatus::FirstTrust { new_device: true },
+            KeyStatus::NotRemembered,
+            KeyStatus::Changed,
+        ];
+        let mut texts = Vec::new();
+        for status in statuses {
+            let check = check(status, UuidStatus::FirstSetup);
+            texts.push(confirmation_text(&check));
+            texts.push(render_checks(&check));
+            texts.push(format!("{check:?}"));
+        }
+        let check = check(FIRST, UuidStatus::FirstSetup);
+        let mut cfg = Config::default();
+        cfg.remember_module(&check.to_remember().unwrap()).unwrap();
+        texts.push(format!("{cfg:?}"));
+        texts.push(format!("{:?}", check.to_remember()));
+        for text in &texts {
+            for full in ["ab".repeat(32), "cd".repeat(32)] {
+                assert!(!text.contains(&full), "full key in {text}");
+            }
+        }
+        let prefix = "abababababababab…";
+        assert!(confirmation_text(&check).contains(prefix));
+        assert!(
+            render_checks(&self::check(KeyStatus::Changed, UuidStatus::Differs)).contains(
+                &format!("DIFFERS from the one remembered for this AC (cert sha256 {prefix})")
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn sticker_tail_not_in_errors_or_logs() {
+        let logs = LogBuffer::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let check = sticker_check();
+        let (_, shown) = typed(&check, "n\n").await;
+        assert!(shown.contains("…7F3A?"), "shown on the terminal: {shown}");
+        let path = std::env::temp_dir().join(format!(
+            "controlz-test-never-written-{}.toml",
+            std::process::id()
+        ));
+        let mut cfg = Config::default();
+        let answer = async { typed(&check, "n\n").await.0 };
+        let err = confirm_and_remember(&check, answer, &mut cfg, &path, "controlz.test")
+            .await
+            .unwrap_err();
+        assert_eq!(cfg, Config::default(), "nothing remembered");
+        assert!(!path.exists());
+        let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        for text in [
+            err.to_string(),
+            format!("{err:?}"),
+            format!("{check:?}"),
+            format!("{:?}", check.to_remember()),
+            logged,
+            render_checks(&check),
+            cfg.to_toml().unwrap(),
+        ] {
+            for tail in ["7F3A", "7f3a"] {
+                assert!(!text.contains(tail), "{tail} in {text}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn first_setup_remembers_only_after_confirmation() {
+        let dir = std::env::temp_dir().join(format!(
+            "controlz-test-setup-hook-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("config.toml");
+        let host = "controlz.test";
+        let check = sticker_check();
+        // Nothing remembered yet: a first setup.
+        let mut cfg = Config::default();
+        assert_eq!(cfg.remembered_module(), None);
+
+        // Declined, a sticker "no", or EOF: nothing written.
+        for no in ["\nn\n", "\n\n", "n\n", ""] {
+            let answer = async { typed(&check, no).await.0 };
+            let confirmed = confirm_and_remember(&check, answer, &mut cfg, &path, host).await;
+            assert!(!confirmed.unwrap_or(false), "{no:?}");
+            assert!(!path.exists(), "{no:?}");
+            assert_eq!(cfg, Config::default(), "{no:?}");
+        }
+
+        let answer = async { typed(&check, "\ny\n").await.0 };
+        let confirmed = confirm_and_remember(&check, answer, &mut cfg, &path, host)
+            .await
+            .unwrap();
+        assert!(confirmed);
+        let saved = Config::load_from(&path).unwrap();
+        assert_eq!(saved.remembered_module(), check.to_remember());
+        assert_eq!(
+            saved.remembered_module().unwrap().setup_key,
+            Some("ab".repeat(32))
+        );
+        assert_eq!(saved.get("ac.uuid").unwrap().as_deref(), Some(STICKER_UUID));
+        assert_eq!(saved.get("ac.host").unwrap().as_deref(), Some(host));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("trusted"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A snapshot reader that always answers `connected` and counts its calls.
+    fn snapshot(
+        connected: bool,
+        calls: &Arc<std::sync::atomic::AtomicUsize>,
+    ) -> impl Fn() -> std::future::Ready<bool> {
+        let calls = Arc::clone(calls);
+        move || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::ready(connected)
+        }
+    }
+
+    #[tokio::test]
+    async fn warns_when_the_ac_does_not_connect_after_setup() {
+        let limit = Duration::from_millis(50);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = || calls.load(std::sync::atomic::Ordering::SeqCst);
+        let (tx, rx) = broadcast::channel(8);
+        assert!(
+            !connected_within(rx, snapshot(false, &calls), limit).await,
+            "nothing happened"
+        );
+        assert_eq!(count(), 1, "checked once before waiting");
+
+        let rx = tx.subscribe();
+        tx.send(Milestone::RouteServed).unwrap();
+        tx.send(Milestone::ClientCertIssued).unwrap();
+        assert!(
+            !connected_within(rx, snapshot(false, &calls), limit).await,
+            "a /route fetch or a certificate is not a connect"
+        );
+
+        for after_connect in [
+            Milestone::MqttConnected,
+            Milestone::MqttDisconnected,
+            Milestone::State(AcState::default()),
+        ] {
+            let rx = tx.subscribe();
+            tx.send(after_connect.clone()).unwrap();
+            assert!(
+                connected_within(rx, snapshot(false, &calls), limit).await,
+                "{after_connect:?}"
+            );
+        }
+
+        // Connected before the receiver was subscribed: the snapshot says so.
+        let rx = tx.subscribe();
+        assert!(connected_within(rx, snapshot(true, &calls), limit).await);
+
+        // Lagged: the connect may be lost; the snapshot decides.
+        let (tx, _keep) = broadcast::channel(1);
+        for connected in [true, false] {
+            let rx = tx.subscribe();
+            tx.send(Milestone::MqttConnected).unwrap();
+            tx.send(Milestone::RouteServed).unwrap();
+            let before = count();
+            // Not connected before waiting; `connected` after the lag.
+            let reader = {
+                let calls = Arc::clone(&calls);
+                let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                move || {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let n = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    std::future::ready(n > 0 && connected)
+                }
+            };
+            assert_eq!(
+                connected_within(rx, reader, limit).await,
+                connected,
+                "lagged, snapshot connected={connected}"
+            );
+            assert_eq!(count() - before, 2, "before waiting and after the lag");
+        }
+
+        let warning = no_connect_warning(PIN_WINDOW);
+        assert!(
+            warning.starts_with("setup: WARNING: the AC has not connected"),
+            "{warning}"
+        );
+        assert!(warning.contains("within 15 min"), "{warning}");
+        assert!(warning.contains("change your Wi-Fi password"), "{warning}");
+        assert!(warning.contains("`controlz ac serve --pin`"), "{warning}");
     }
 
     #[test]
@@ -838,23 +1833,26 @@ mod tests {
             };
             pin_window(&serve)
         };
-        assert!(!window(&["serve"]));
-        assert!(window(&["serve", "--pin"]));
-        assert!(window(&["serve", "--dns"]));
-        assert!(window(&["serve", "--dns", "--pin"]));
-        let config = serve_config(
-            IpAddr::from([192, 0, 2, 7]), // privacy:allow (TEST-NET-1)
-            "controlz.test".to_owned(),
-            Path::new("/nonexistent/pki"),
-            false,
-        );
-        assert_eq!(
-            config.pinning,
-            Some(Pinning {
-                pins: ModulePins::new("/nonexistent/pki"),
-                window: false,
-            })
-        );
+        assert_eq!(window(&["serve"]), None);
+        assert_eq!(window(&["serve", "--pin"]), Some(PIN_WINDOW));
+        assert_eq!(window(&["serve", "--dns"]), Some(PIN_WINDOW));
+        assert_eq!(window(&["serve", "--dns", "--pin"]), Some(PIN_WINDOW));
+        assert_eq!(PIN_WINDOW, Duration::from_mins(15));
+        for window in [None, Some(PIN_WINDOW)] {
+            let config = serve_config(
+                IpAddr::from([192, 0, 2, 7]), // privacy:allow (TEST-NET-1)
+                "controlz.test".to_owned(),
+                Path::new("/nonexistent/pki"),
+                window,
+            );
+            assert_eq!(
+                config.pinning,
+                Some(Pinning {
+                    pins: ModulePins::new("/nonexistent/pki"),
+                    window,
+                })
+            );
+        }
     }
 
     #[test]

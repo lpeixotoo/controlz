@@ -1008,14 +1008,22 @@ pub struct MqttConfig {
 /// CONNECT `clientId` is the session's uuid and its `SubjectPublicKeyInfo`
 /// SHA-256 equals the uuid's pin. Without a pin, the first such CONNECT is
 /// pinned only inside a pinning window; an existing pin is never replaced.
+///
+/// The window opens when the broker starts and closes after `window` or
+/// right after the first pin, whichever comes first (B2), so at most one
+/// key is pinned per window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pinning {
     /// Where the pins are stored (the PKI directory).
     pub pins: ModulePins,
-    /// Whether a module without a pin may be pinned now: `ac setup`, and
-    /// `ac serve` with `--dns` or `--pin`.
-    pub window: bool,
+    /// How long a module without a pin may be pinned after the broker
+    /// starts ([`PIN_WINDOW`] for `ac setup`, and `ac serve` with `--dns`
+    /// or `--pin`); `None` for no window.
+    pub window: Option<Duration>,
 }
+
+/// How long a pinning window stays open at most (B2).
+pub const PIN_WINDOW: Duration = Duration::from_mins(15);
 
 impl MqttConfig {
     /// Checks the bind address.
@@ -1115,8 +1123,10 @@ pub struct MqttSession {
     topics: Topics,
     limits: Limits,
     pinning: Option<Pinning>,
-    /// Makes "read the pin, then write it" one step across connections.
-    pin_lock: Mutex<()>,
+    /// Until when an unpinned module may be pinned; `None` once closed (after
+    /// the first pin, B2) or when there is no window. Also makes "read the
+    /// pin, then write it" one step across connections.
+    pin_window: Mutex<Option<std::time::Instant>>,
     events: mpsc::Sender<DeviceEvent>,
     active: Mutex<Option<Active>>,
     next_id: AtomicU64,
@@ -1188,12 +1198,18 @@ impl MqttSession {
             return Err(ControlError::invalid("device uuid is empty or malformed"));
         }
         let (events, receiver) = mpsc::channel(EVENT_QUEUE);
+        // A window too long to represent is capped at a year.
+        let now = std::time::Instant::now();
+        let pin_window = pinning.as_ref().and_then(|p| p.window).and_then(|w| {
+            now.checked_add(w)
+                .or_else(|| now.checked_add(Duration::from_hours(365 * 24)))
+        });
         let session = Self {
             uuid: uuid.to_owned(),
             topics: Topics::new(uuid),
             limits,
             pinning,
-            pin_lock: Mutex::new(()),
+            pin_window: Mutex::new(pin_window),
             events,
             active: Mutex::new(None),
             next_id: AtomicU64::new(1),
@@ -1365,7 +1381,11 @@ impl MqttSession {
         let Some(pinning) = &self.pinning else {
             return Err(Refusal::NoPinning);
         };
-        let _one_at_a_time = self.pin_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut window = self
+            .pin_window
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let window_open = window.is_some_and(|until| std::time::Instant::now() < until);
         let pinned = pinning
             .pins
             .get(&self.uuid)
@@ -1385,13 +1405,15 @@ impl MqttSession {
             Some(pin) => Err(Refusal::PinMismatch {
                 pinned: short_fingerprint(&pin).to_owned(),
             }),
-            None if !pinning.window => Err(Refusal::NoPinOutsideWindow),
+            None if !window_open => Err(Refusal::NoPinOutsideWindow),
             None if !commit => Ok(()),
             None => {
                 let stored = pinning
                     .pins
                     .pin_first(&self.uuid, &cert.spki_sha256)
                     .map_err(|e| Refusal::Store(e.to_string()))?;
+                // One pin per window (B2): close it whatever happens next.
+                *window = None;
                 if stored != cert.spki_sha256 {
                     // Another process pinned a different key meanwhile.
                     return Err(Refusal::PinMismatch {
@@ -1412,6 +1434,7 @@ impl MqttSession {
                     "mqtt: module certificate pinned (SPKI SHA-256); only this key is accepted \
                      from now on"
                 );
+                tracing::info!("mqtt: pinning window closed after the first pin");
                 Ok(())
             }
         }
@@ -1841,7 +1864,8 @@ impl fmt::Display for Refusal {
             Self::ClientId => f.write_str("the CONNECT clientId is not the configured ac.uuid"),
             Self::NoPinning => f.write_str("this broker has no pin store"),
             Self::NoPinOutsideWindow => f.write_str(
-                "no key pinned for this module yet; run `controlz ac serve --pin` (or --dns) \
+                "no key pinned for this module yet and no pinning window open (it closes \
+                 after 15 min or after the first pin); run `controlz ac serve --pin` (or --dns) \
                  to pin it on its next connect",
             ),
             Self::PinMismatch { pinned } => write!(
@@ -2675,6 +2699,10 @@ mod tests {
     }
 
     async fn start_pinning(dir: &std::path::Path, window: bool) -> MqttBroker {
+        start_pinning_for(dir, window.then_some(PIN_WINDOW)).await
+    }
+
+    async fn start_pinning_for(dir: &std::path::Path, window: Option<Duration>) -> MqttBroker {
         let config = MqttConfig {
             pinning: Some(Pinning {
                 pins: ModulePins::new(dir),
@@ -2898,6 +2926,65 @@ mod tests {
         client.expect_closed().await;
         logged(&logs, "this broker has no pin store").await;
         broker.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn pinning_window_closes_after_its_timeout() {
+        let (logs, _guard) = capture();
+        let dir = pin_dir("expired");
+        let broker = start_pinning_for(&dir, Some(Duration::from_millis(50))).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let lg = client_identity(&FOREIGN_CA, UUID);
+        let mut client = tls_connect(broker.local_addr(), Some(&lg)).await.unwrap();
+        client.expect_closed().await;
+        let text = logged(&logs, "no key pinned for this module yet").await;
+        assert!(text.contains("no pinning window open"), "{text}");
+        assert_eq!(
+            pin_files(&dir),
+            Vec::<std::path::PathBuf>::new(),
+            "nothing pinned"
+        );
+        broker.shutdown().await;
+
+        // Control: the same key inside a window that is still open is pinned.
+        let broker = start_pinning_for(&dir, Some(Duration::from_secs(60))).await;
+        let _device = tls_device(&broker, &lg).await;
+        logged(&logs, "mqtt: module certificate pinned").await;
+        assert_eq!(pin_files(&dir).len(), 1);
+        broker.shutdown().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn pinning_window_closes_after_the_first_pin() {
+        let (logs, _guard) = capture();
+        let dir = pin_dir("once");
+        let broker = start_pinning(&dir, true).await;
+        let lg = client_identity(&FOREIGN_CA, UUID);
+        let device = tls_device(&broker, &lg).await;
+        logged(&logs, "mqtt: pinning window closed after the first pin").await;
+        drop(device);
+        assert_eq!(next(&broker).await, DeviceEvent::Disconnected);
+
+        // Even with the pin file gone, this session pins no second key.
+        for file in pin_files(&dir) {
+            std::fs::remove_file(file).unwrap();
+        }
+        let second = client_identity(&FOREIGN_CA, UUID);
+        let mut client = tls_connect(broker.local_addr(), Some(&second))
+            .await
+            .unwrap();
+        client.expect_closed().await;
+        logged(&logs, "no pinning window open").await;
+        assert_eq!(pin_files(&dir), Vec::<std::path::PathBuf>::new());
+        assert_eq!(
+            logs.text()
+                .matches("mqtt: module certificate pinned")
+                .count(),
+            1
+        );
+        broker.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

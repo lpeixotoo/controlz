@@ -1,0 +1,25 @@
+# Setup-key list (format; ships empty). A setup key is the TLS certificate an LG
+# Wi-Fi module presents on its SoftAP setup port 5500.
+#
+# What this is: a bundle of setup keys that are public and shared by a whole
+# LG module family, like a CA bundle. It ships EMPTY: no setup key is known
+# to controlz. `controlz ac setup` trusts a module's key on the first setup of
+# an AC only after the user confirms, remembers it for that AC, and later
+# setups must show the same key (B2). An entry here only changes how a key is
+# shown ("listed"); it never skips the first-setup confirmation.
+#
+# Compiled into controlz_core (`include_str!` in core/src/ac/setup.rs); a test
+# checks that this file parses, that every hash is 64 lowercase hex characters
+# and that no entry repeats.
+#
+# Adding an entry: only for a key confirmed from public sources to be shared
+# by a whole LG module family (never a single device's key), and only after
+# the user decides to publish it. Fields:
+#   kind    "cert-sha256" (SHA-256 of the certificate DER, what
+#           `openssl x509 -fingerprint -sha256` prints) or "spki-sha256"
+#           (SHA-256 of the DER SubjectPublicKeyInfo)
+#   sha256  64 lowercase hex characters, no colons
+#   family  module / chip / protocol it was seen on
+#   source  where it was seen and why it is LG-wide
+#   added   date the entry was added (YYYY-MM-DD)
+# Never put device identifiers (serials, uuids, MACs, IPs, SSIDs) here.

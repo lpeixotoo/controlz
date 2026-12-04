@@ -7,13 +7,14 @@
 //! legacy renegotiation. They are meant for module traffic only; never use
 //! them for anything else.
 
+use std::fmt;
 use std::pin::Pin;
 use std::time::Duration;
 
 use openssl::pkey::{PKey, Private};
 use openssl::ssl::{
-    Ssl, SslAcceptor, SslAcceptorBuilder, SslConnector, SslMethod, SslOptions, SslVerifyMode,
-    SslVersion,
+    Ssl, SslAcceptor, SslAcceptorBuilder, SslConnector, SslMethod, SslOptions, SslRef,
+    SslVerifyMode, SslVersion,
 };
 use openssl::stack::Stack;
 use openssl::stack::StackRef;
@@ -227,8 +228,11 @@ fn server_builder(cert: &X509, key: &PKey<Private>) -> Result<SslAcceptorBuilder
 
 /// A client-side TLS connector for the module's setup port.
 ///
-/// Certificate verification is off: the module's certificate is self-signed
-/// and the same on every device, so it proves nothing.
+/// Handshake verification is off: the module's certificate is self-signed
+/// and shared by a whole LG module family, so no CA or hostname check
+/// applies. The setup client checks the key itself after the handshake,
+/// before it sends anything ([`peer_cert_fingerprints`] against the key
+/// remembered for the AC, or a first trust the user confirms, B2).
 ///
 /// # Errors
 /// [`ControlError::Invalid`] if OpenSSL rejects the profile.
@@ -244,6 +248,70 @@ pub fn module_connector() -> Result<SslConnector> {
     builder.set_options(SslOptions::ALLOW_UNSAFE_LEGACY_RENEGOTIATION | LEGACY_SERVER_CONNECT);
     builder.set_verify(SslVerifyMode::NONE);
     Ok(builder.build())
+}
+
+/// SHA-256 fingerprints of a peer certificate, as lowercase hex.
+///
+/// `Debug` shows only [`short_sha256`] prefixes: a module's setup key may be
+/// shared by a whole LG module family, so the full value never goes into
+/// logs, errors or bug reports (B2).
+#[derive(Clone, PartialEq, Eq)]
+pub struct CertFingerprints {
+    /// SHA-256 of the certificate's DER (what `openssl x509 -fingerprint
+    /// -sha256` prints, without colons).
+    pub cert_sha256: String,
+    /// SHA-256 of its DER `SubjectPublicKeyInfo`.
+    pub spki_sha256: String,
+}
+
+impl fmt::Debug for CertFingerprints {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CertFingerprints")
+            .field("cert_sha256", &short_sha256(&self.cert_sha256))
+            .field("spki_sha256", &short_sha256(&self.spki_sha256))
+            .finish()
+    }
+}
+
+/// Characters of a SHA-256 shown by [`short_sha256`].
+const SHORT_SHA256: usize = 16;
+
+/// The first 16 hex characters of a SHA-256 fingerprint and `…`: enough to
+/// compare two keys on screen. The only form in which a setup key appears in
+/// text, errors, `Debug` output or logs (B2).
+#[must_use]
+pub fn short_sha256(hex: &str) -> String {
+    let head: String = hex.chars().take(SHORT_SHA256).collect();
+    format!("{head}…")
+}
+
+/// The fingerprints of the certificate the peer presented in `ssl`'s
+/// handshake.
+///
+/// # Errors
+/// [`ControlError::Device`] if the peer presented no certificate;
+/// [`ControlError::Invalid`] if OpenSSL cannot encode it.
+pub fn peer_cert_fingerprints(ssl: &SslRef) -> Result<CertFingerprints> {
+    let cert = ssl
+        .peer_certificate()
+        .ok_or_else(|| ControlError::device("the peer presented no TLS certificate"))?;
+    cert_fingerprints(&cert)
+}
+
+/// The fingerprints of `cert` (see [`CertFingerprints`]).
+///
+/// # Errors
+/// [`ControlError::Invalid`] if OpenSSL cannot encode it.
+pub fn cert_fingerprints(cert: &X509Ref) -> Result<CertFingerprints> {
+    let der = cert.to_der().map_err(invalid)?;
+    let spki = cert
+        .public_key()
+        .and_then(|key| key.public_key_to_der())
+        .map_err(invalid)?;
+    Ok(CertFingerprints {
+        cert_sha256: hex::encode(openssl::sha::sha256(&der)),
+        spki_sha256: hex::encode(openssl::sha::sha256(&spki)),
+    })
 }
 
 /// Runs the server side of the TLS handshake on `stream`, bounded by
@@ -477,6 +545,26 @@ mod tests {
         client_renegotiates(&b.build())
             .await
             .expect("renegotiation with a permissive server");
+    }
+
+    #[tokio::test]
+    async fn peer_fingerprints_match_the_server_certificate() {
+        let (client, _server) = handshake(module_like_client()).await;
+        let client = client.expect("client handshake");
+        let got = peer_cert_fingerprints(client.ssl()).unwrap();
+        let cert = FIXTURE.server.cert();
+        let der = cert.to_der().unwrap();
+        let digest = cert.digest(openssl::hash::MessageDigest::sha256()).unwrap();
+        assert_eq!(
+            got.cert_sha256,
+            hex::encode(digest),
+            "= openssl x509 -fingerprint"
+        );
+        assert_eq!(got.cert_sha256, hex::encode(openssl::sha::sha256(&der)));
+        let spki = cert.public_key().unwrap().public_key_to_der().unwrap();
+        assert_eq!(got.spki_sha256, hex::encode(openssl::sha::sha256(&spki)));
+        assert_eq!(got, cert_fingerprints(cert).unwrap());
+        assert_ne!(got.cert_sha256, got.spki_sha256);
     }
 
     // ---- mqtt_acceptor: mandatory client certificate ----
