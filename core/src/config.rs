@@ -3,12 +3,15 @@
 //! Stored as TOML at `~/Library/Application Support/Controlz/config.toml`.
 //! Secrets (the TV client-key) never go here; they live in the Keychain.
 
+use std::fmt;
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::ac::setup::{RememberedModule, is_sha256_hex};
+use crate::ac::tls::short_sha256;
 use crate::error::{ControlError, Result};
 use crate::wol::parse_mac;
 
@@ -46,7 +49,9 @@ pub struct TvConfig {
 
 /// `[ac]` section: air conditioner on the local cloud route (D20), written by
 /// `controlz ac setup`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+///
+/// `Debug` shows only a [`short_sha256`] prefix of `setup_key`.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AcConfig {
     /// The Wi-Fi module's `ThinQ` device id (from `getDeviceInfo`). Private:
     /// it stays in this local file, never in logs or the repo.
@@ -59,8 +64,26 @@ pub struct AcConfig {
     /// server certificate's SAN.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// The remembered AC's setup key: SHA-256 of its setup-port certificate,
+    /// lowercase hex (B2). Written by `ac setup` together with `uuid`; not
+    /// settable with [`Config::set`], which clears it when `ac.uuid` changes.
+    /// See [`Config::remembered_module`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_key: Option<String>,
     #[serde(flatten, default, skip_serializing_if = "toml::Table::is_empty")]
     extra: toml::Table,
+}
+
+impl fmt::Debug for AcConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AcConfig")
+            .field("uuid", &self.uuid)
+            .field("bind", &self.bind)
+            .field("host", &self.host)
+            .field("setup_key", &self.setup_key.as_deref().map(short_sha256))
+            .field("extra", &self.extra)
+            .finish()
+    }
 }
 
 impl Config {
@@ -172,7 +195,15 @@ impl Config {
                     // The value is private: do not echo it.
                     return Err(ControlError::invalid("bad ac.uuid"));
                 }
-                self.ac.get_or_insert_default().uuid = Some(value.to_owned());
+                let ac = self.ac.get_or_insert_default();
+                // The setup key belongs to the AC it was confirmed for: a
+                // hand-set uuid must not inherit it, or the next setup of
+                // that uuid would skip the first-trust confirmation (B2).
+                // The same uuid keeps it; `remember_module` sets it after.
+                if ac.uuid.as_deref() != Some(value) {
+                    ac.setup_key = None;
+                }
+                ac.uuid = Some(value.to_owned());
             }
             "ac.bind" => {
                 let ip: IpAddr = value.parse().map_err(|_| {
@@ -218,6 +249,41 @@ impl Config {
             "ac.host" => Ok(ac.and_then(|a| a.host.clone())),
             _ => Err(unknown_key(key)),
         }
+    }
+}
+
+impl Config {
+    /// The AC remembered from its last confirmed setup: `ac.uuid` with its
+    /// setup key, if any (an AC set up before B2 has only the uuid).
+    #[must_use]
+    pub fn remembered_module(&self) -> Option<RememberedModule> {
+        let ac = self.ac.as_ref()?;
+        let uuid = ac.uuid.clone()?;
+        Some(RememberedModule {
+            uuid,
+            setup_key: ac.setup_key.as_deref().map(str::to_ascii_lowercase),
+        })
+    }
+
+    /// Remembers `module` as the AC: sets `ac.uuid` (validated like
+    /// [`Config::set`]) and its setup key. Not saved until
+    /// [`Config::save_to`].
+    ///
+    /// # Errors
+    /// [`ControlError::Invalid`] for a bad uuid or a setup key that is not 64
+    /// lowercase hex characters; nothing changes then.
+    pub fn remember_module(&mut self, module: &RememberedModule) -> Result<()> {
+        if let Some(key) = &module.setup_key
+            && !is_sha256_hex(key)
+        {
+            return Err(ControlError::invalid(
+                "the setup key must be 64 lowercase hex characters",
+            ));
+        }
+        self.set("ac.uuid", &module.uuid)?;
+        let ac = self.ac.get_or_insert_default();
+        ac.setup_key.clone_from(&module.setup_key);
+        Ok(())
     }
 }
 
@@ -367,6 +433,130 @@ mod tests {
         let err = cfg.set("ac.uuid", &long).unwrap_err();
         assert!(!err.to_string().contains(&long), "uuid echoed: {err}");
         assert_eq!(cfg, before);
+    }
+
+    #[test]
+    fn remembered_module_round_trips_outside_config_keys() {
+        let dir = TempDir::new("remember");
+        let path = dir.0.join("config.toml");
+        let mut cfg = Config::default();
+        assert_eq!(cfg.remembered_module(), None);
+        let key = "ab".repeat(32);
+        let module = RememberedModule {
+            uuid: "00000000-fake-0000-0000-000000000000".to_owned(),
+            setup_key: Some(key.clone()),
+        };
+        cfg.remember_module(&module).unwrap();
+        cfg.save_to(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains(&format!("setup_key = \"{key}\"")), "{text}");
+        let loaded = Config::load_from(&path).unwrap();
+        assert_eq!(loaded.remembered_module(), Some(module.clone()));
+        assert_eq!(
+            loaded.get("ac.uuid").unwrap().as_deref(),
+            Some(module.uuid.as_str())
+        );
+        // Not reachable through `config set/get`.
+        assert!(!CONFIG_KEYS.contains(&"ac.setup_key"));
+        assert!(cfg.clone().set("ac.setup_key", &key).is_err());
+        assert!(loaded.get("ac.setup_key").is_err());
+
+        // Without a key (an AC set up before B2): the old key is dropped.
+        let uuid_only = RememberedModule {
+            setup_key: None,
+            ..module.clone()
+        };
+        cfg.remember_module(&uuid_only).unwrap();
+        assert!(!cfg.to_toml().unwrap().contains("setup_key"));
+        assert_eq!(cfg.remembered_module(), Some(uuid_only));
+
+        // Bad values change nothing.
+        let before = cfg.clone();
+        for bad in [
+            RememberedModule {
+                setup_key: Some(key.to_uppercase()),
+                ..module.clone()
+            },
+            RememberedModule {
+                uuid: "a/b".to_owned(),
+                ..module.clone()
+            },
+        ] {
+            assert!(cfg.remember_module(&bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(cfg, before);
+    }
+
+    #[test]
+    fn setting_another_uuid_forgets_the_setup_key() {
+        let key = "ab".repeat(32);
+        let module = RememberedModule {
+            uuid: "00000000-fake-0000-0000-000000000000".to_owned(),
+            setup_key: Some(key.clone()),
+        };
+        let mut cfg = Config::default();
+        cfg.remember_module(&module).unwrap();
+        // The same uuid (surrounding spaces are trimmed) keeps the key.
+        cfg.set("ac.uuid", &format!(" {} ", module.uuid)).unwrap();
+        assert_eq!(cfg.remembered_module(), Some(module.clone()));
+        // Another uuid drops it: that AC's next setup is a first trust.
+        cfg.set("ac.uuid", "11111111-fake-0000-0000-000000000000")
+            .unwrap();
+        assert_eq!(
+            cfg.remembered_module(),
+            Some(RememberedModule {
+                uuid: "11111111-fake-0000-0000-000000000000".to_owned(),
+                setup_key: None,
+            })
+        );
+        assert!(!cfg.to_toml().unwrap().contains(&key));
+        // Going back to the first uuid does not bring the key back.
+        cfg.set("ac.uuid", &module.uuid).unwrap();
+        assert_eq!(cfg.remembered_module().unwrap().setup_key, None);
+        // A refused uuid changes nothing, key included.
+        cfg.remember_module(&module).unwrap();
+        assert!(cfg.set("ac.uuid", "a/b").is_err());
+        assert_eq!(cfg.remembered_module(), Some(module));
+    }
+
+    #[test]
+    fn debug_shows_only_a_setup_key_prefix() {
+        let key = "ab".repeat(32);
+        let mut cfg = Config::default();
+        cfg.remember_module(&RememberedModule {
+            uuid: "00000000-fake-0000-0000-000000000000".to_owned(),
+            setup_key: Some(key.clone()),
+        })
+        .unwrap();
+        let out = format!("{cfg:?}");
+        assert!(!out.contains(&key), "{out}");
+        assert!(
+            out.contains(&format!("setup_key: Some(\"{}…\")", &key[..16])),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn uuid_only_config_is_remembered_without_a_key() {
+        // A config written before B2.
+        let cfg: Config = toml::from_str("[ac]\nuuid = \"00000000-fake\"\n").unwrap();
+        assert_eq!(
+            cfg.remembered_module(),
+            Some(RememberedModule {
+                uuid: "00000000-fake".to_owned(),
+                setup_key: None,
+            })
+        );
+        let mixed: Config = toml::from_str(&format!(
+            "[ac]\nuuid = \"u\"\nsetup_key = \"{}\"\n",
+            "AB".repeat(32)
+        ))
+        .unwrap();
+        assert_eq!(
+            mixed.remembered_module().unwrap().setup_key,
+            Some("ab".repeat(32)),
+            "normalised to lowercase"
+        );
     }
 
     fn assert_no_tmp_files(dir: &Path) {
