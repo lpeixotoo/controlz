@@ -24,12 +24,15 @@
 //! ([`IPV4_SUBNET_PREFIX`], [`IPV6_SUBNET_PREFIX`]) are dropped before the
 //! TLS handshake. Connections are capped, and
 //! handshakes, headers, bodies and whole connections are time-bounded. Logs
-//! never contain the uuid or the CSR.
+//! never contain the uuid or the CSR. Every TLS handshake, here and on the
+//! MQTT broker, is logged at info with the SNI the client sent and, on
+//! failure, why ([`accept_logged`], B5).
 
 use std::convert::Infallible;
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -40,11 +43,13 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use openssl::ssl::SslAcceptor;
+use openssl::ssl::{NameType, Ssl, SslAcceptor};
 use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
+use tokio_openssl::SslStream;
 
 use super::pki::{Ca, MAX_CLIENT_DAYS, Pki};
 use super::tls;
@@ -571,6 +576,45 @@ async fn accept_loop(
     }
 }
 
+/// Runs the server side of a module TLS handshake, like [`tls::accept`]
+/// (bounded by [`tls::HANDSHAKE_TIMEOUT`]), and logs it at info (B5): the
+/// SNI the client sent (`-` without one) and, on failure, the reason, such
+/// as the alert a client sends when it refuses our certificate for the name
+/// it asked for. `service` names the listener: `cloud` (443) or `mqtt`
+/// (8883). Returns `None` when the handshake fails.
+pub(crate) async fn accept_logged<S>(
+    acceptor: &SslAcceptor,
+    stream: S,
+    service: &'static str,
+) -> Option<SslStream<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut tls = match Ssl::new(acceptor.context()).and_then(|ssl| SslStream::new(ssl, stream)) {
+        Ok(tls) => tls,
+        Err(e) => {
+            tracing::info!(service, reason = %e, "tls: handshake failed");
+            return None;
+        }
+    };
+    let outcome = tokio::time::timeout(tls::HANDSHAKE_TIMEOUT, Pin::new(&mut tls).accept()).await;
+    let sni = tls
+        .ssl()
+        .servername(NameType::HOST_NAME)
+        .unwrap_or("-")
+        .to_owned();
+    let reason = match outcome {
+        Ok(Ok(())) => {
+            tracing::info!(service, sni, "tls: handshake done");
+            return Some(tls);
+        }
+        Ok(Err(e)) => e.to_string(),
+        Err(_) => "timed out".to_owned(),
+    };
+    tracing::info!(service, sni, reason, "tls: handshake failed");
+    None
+}
+
 async fn serve_connection(
     stream: TcpStream,
     acceptor: Arc<SslAcceptor>,
@@ -578,12 +622,8 @@ async fn serve_connection(
     _permit: OwnedSemaphorePermit,
 ) {
     let connection = async {
-        let tls = match tls::accept(&acceptor, stream).await {
-            Ok(tls) => tls,
-            Err(e) => {
-                tracing::debug!(error = %e, "cloud: TLS handshake failed");
-                return;
-            }
+        let Some(tls) = accept_logged(&acceptor, stream, "cloud").await else {
+            return;
         };
         let service = service_fn(move |request| {
             let session = Arc::clone(&session);
@@ -962,6 +1002,64 @@ mod tests {
             wildcard_of("2001:db8::10".parse().unwrap()),
             IpAddr::V6(Ipv6Addr::UNSPECIFIED)
         );
+    }
+
+    // ---- Handshake logging (B5) ----
+
+    /// Handshakes `client` (SNI `sni`, or none) against our server
+    /// certificate over a pipe and returns (accepted, info logs).
+    async fn logged_handshake(client: SslConnector, sni: Option<&str>) -> (bool, String) {
+        let buffer = Buffer::default();
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let acceptor = tls::server_acceptor(FIXTURE.server.cert(), FIXTURE.server.key()).unwrap();
+        let (c, s) = tokio::io::duplex(16 * 1024);
+        let connect = async move {
+            let config = client.configure().unwrap();
+            let ssl = match sni {
+                Some(name) => config.into_ssl(name).unwrap(),
+                None => config
+                    .use_server_name_indication(false)
+                    .verify_hostname(false)
+                    .into_ssl("unused")
+                    .unwrap(),
+            };
+            let mut tls = SslStream::new(ssl, c).unwrap();
+            let _ = Pin::new(&mut tls).connect().await;
+        };
+        let ((), accepted) = tokio::join!(connect, accept_logged(&acceptor, s, "cloud"));
+        let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        (accepted.is_some(), logs)
+    }
+
+    #[tokio::test]
+    async fn handshakes_are_logged_with_sni_and_reason() {
+        let trusting = || module_client(Some(FIXTURE.ca.cert()));
+        let (ok, logs) = logged_handshake(trusting(), Some(HOSTNAME)).await;
+        assert!(ok, "{logs}");
+        assert!(logs.contains(" INFO "), "{logs}");
+        assert!(
+            logs.contains(&format!(
+                "tls: handshake done service=\"cloud\" sni=\"{HOSTNAME}\""
+            )),
+            "{logs}"
+        );
+        // A client asking for a name our certificate does not carry refuses it.
+        let (ok, logs) = logged_handshake(trusting(), Some("other.test")).await;
+        assert!(!ok, "{logs}");
+        assert!(
+            logs.contains("tls: handshake failed service=\"cloud\" sni=\"other.test\" reason="),
+            "{logs}"
+        );
+        assert!(logs.contains("alert"), "the client's alert: {logs}");
+        let (ok, logs) = logged_handshake(module_client(None), None).await;
+        assert!(ok, "{logs}");
+        assert!(logs.contains("sni=\"-\""), "{logs}");
     }
 
     // ---- Mock device over real TCP ----

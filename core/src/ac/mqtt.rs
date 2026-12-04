@@ -60,6 +60,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 
+use super::cloud::accept_logged;
 use super::pki::{ModulePins, Pki};
 use super::tls;
 use crate::error::{ControlError, Result};
@@ -2032,12 +2033,8 @@ async fn serve_tcp(
     session: Arc<MqttSession>,
     _permit: OwnedSemaphorePermit,
 ) {
-    let tls = match tls::accept(&acceptor.acceptor, stream).await {
-        Ok(tls) => tls,
-        Err(e) => {
-            tracing::debug!(error = %e, "mqtt: TLS handshake failed");
-            return;
-        }
+    let Some(tls) = accept_logged(&acceptor.acceptor, stream, "mqtt").await else {
+        return;
     };
     let peer = acceptor.classify(tls.ssl());
     session.serve(tls, peer).await;
@@ -2642,7 +2639,12 @@ mod tests {
             );
         }
         let deadline = Instant::now() + WAIT;
-        while logs.text().matches("mqtt: TLS handshake failed").count() < 3 {
+        while logs
+            .text()
+            .matches("tls: handshake failed service=\"mqtt\"")
+            .count()
+            < 3
+        {
             assert!(Instant::now() < deadline, "{}", logs.text());
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

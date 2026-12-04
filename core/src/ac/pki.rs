@@ -194,10 +194,14 @@ impl Ca {
     /// # Errors
     /// [`ControlError::Invalid`] if `hostname` is empty or signing fails.
     pub fn issue_server(&self, hostname: &str) -> Result<Identity> {
+        self.issue_server_with_key(hostname, rsa_key()?)
+    }
+
+    /// [`Ca::issue_server`] for an existing `key` instead of a fresh one.
+    fn issue_server_with_key(&self, hostname: &str, key: PKey<Private>) -> Result<Identity> {
         if hostname.trim().is_empty() {
             return Err(ControlError::invalid("server hostname is empty"));
         }
-        let key = rsa_key()?;
         let mut name = X509NameBuilder::new().map_err(invalid)?;
         name.append_entry_by_nid(Nid::COMMONNAME, hostname)
             .map_err(invalid)?;
@@ -317,6 +321,21 @@ fn check_csr_key(key: &PKeyRef<Public>) -> Result<()> {
     }
 }
 
+/// TEST ONLY (T1.11): a deliberately wrong server certificate, to find out
+/// whether the module checks the certificate it is shown. See
+/// [`Pki::with_test_server_cert`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TestServerCert {
+    /// Right hostname, but issued by a throwaway CA the module was never given.
+    ForeignCa,
+    /// Issued by our server CA, but for [`WRONG_TEST_HOST`] instead of the real host.
+    WrongHost,
+}
+
+/// The hostname [`TestServerCert::WrongHost`] certificates are issued for
+/// (`.invalid` is reserved by RFC 2606, so it can never be a real host).
+pub const WRONG_TEST_HOST: &str = "wrong-host.invalid";
+
 /// Both CAs plus the server certificate, persisted as PEM files.
 #[derive(Clone, Debug)]
 pub struct Pki {
@@ -404,6 +423,30 @@ impl Pki {
             client_ca,
             server,
         })
+    }
+
+    /// TEST ONLY (T1.11): replaces the server certificate in memory with a
+    /// deliberately wrong one, for checking whether the module verifies the
+    /// certificate our servers present. Nothing is written to disk; the CAs
+    /// are unchanged.
+    ///
+    /// - [`TestServerCert::ForeignCa`]: a fresh key and a certificate for
+    ///   `hostname`, signed by a throwaway CA that is created here and dropped.
+    /// - [`TestServerCert::WrongHost`]: the current server key, with a
+    ///   certificate from our server CA for [`WRONG_TEST_HOST`] only.
+    ///
+    /// # Errors
+    /// [`ControlError::Invalid`] if `hostname` is empty or generation fails.
+    pub fn with_test_server_cert(mut self, kind: TestServerCert, hostname: &str) -> Result<Self> {
+        self.server = match kind {
+            TestServerCert::ForeignCa => {
+                Ca::generate("Controlz T1.11 test foreign CA")?.issue_server(hostname)?
+            }
+            TestServerCert::WrongHost => self
+                .ca
+                .issue_server_with_key(WRONG_TEST_HOST, self.server.key().clone())?,
+        };
+        Ok(self)
     }
 
     /// Writes all six PEM files to `dir` (created 0700; keys 0600).
@@ -1058,6 +1101,70 @@ mod tests {
         assert!(loaded.server.has_san(HOSTNAME));
         assert!(server_is_current(&loaded.server, &loaded.ca, HOSTNAME).unwrap());
         assert!(!server_is_current(&FIXTURE.server, &loaded.ca, HOSTNAME).unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn foreign_ca_test_cert_has_the_host_but_not_our_ca() {
+        let pki = FIXTURE
+            .clone()
+            .with_test_server_cert(TestServerCert::ForeignCa, HOSTNAME)
+            .unwrap();
+        assert!(pki.server.has_san(HOSTNAME));
+        assert!(!chains_to(pki.server.cert(), FIXTURE.ca.cert()));
+        assert!(!chains_to(pki.server.cert(), FIXTURE.client_ca.cert()));
+        assert!(!pki.server.key().public_eq(FIXTURE.server.key()), "new key");
+        assert!(
+            pki.ca
+                .identity()
+                .key()
+                .public_eq(FIXTURE.ca.identity().key())
+        );
+    }
+
+    #[test]
+    fn wrong_host_test_cert_chains_to_our_ca_with_the_same_key() {
+        let pki = FIXTURE
+            .clone()
+            .with_test_server_cert(TestServerCert::WrongHost, HOSTNAME)
+            .unwrap();
+        assert!(!pki.server.has_san(HOSTNAME));
+        assert!(pki.server.has_san(WRONG_TEST_HOST));
+        assert!(chains_to(pki.server.cert(), FIXTURE.ca.cert()));
+        assert!(pki.server.key().public_eq(FIXTURE.server.key()));
+        let cert_key = pki.server.cert().public_key().unwrap();
+        assert!(
+            cert_key.public_eq(FIXTURE.server.key()),
+            "cert matches the key"
+        );
+    }
+
+    #[test]
+    fn test_server_cert_writes_nothing() {
+        let dir = std::env::temp_dir().join(format!("controlz-pki-t111-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        FIXTURE.save(&dir).unwrap();
+        let snapshot = || {
+            let mut files: Vec<(PathBuf, Vec<u8>)> = fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| {
+                    let path = e.unwrap().path();
+                    let bytes = fs::read(&path).unwrap();
+                    (path, bytes)
+                })
+                .collect();
+            files.sort();
+            files
+        };
+        let before = snapshot();
+        let loaded = Pki::load_or_create(&dir, HOSTNAME).unwrap();
+        for kind in [TestServerCert::ForeignCa, TestServerCert::WrongHost] {
+            loaded
+                .clone()
+                .with_test_server_cert(kind, HOSTNAME)
+                .unwrap();
+        }
+        assert_eq!(snapshot(), before);
         fs::remove_dir_all(&dir).unwrap();
     }
 

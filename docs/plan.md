@@ -235,8 +235,8 @@ Goal: pick a local route for the S4NQ09WA51A and control it from the CLI. Route 
 - notes: the Mac needs a fixed IP (router DHCP reservation, details in docs/local.md) with its Private Wi-Fi Address kept on "Fixed"; the AC needs none. After provisioning the official ThinQ app stops working with the AC until its Wi-Fi is reset. On the device the AC ignored apiServer/mqttServer and asked `common.lgthinq.com` first, so T1.8 was needed; the hostname that works is sslip (D22), and the module keeps its LG/AWS client cert (pinned, D21). The reboot test passed. The temporary payload diagnostics were removed and the review findings fixed (refuse `set` until re-provisioned, ACK counting, full-state read-back). Follow-ups: B1, T7.5. Closed with the user's OK (2026-11-28).
 
 ### T1.10 — CA name constraints on the real AC
-- status: todo
-- deps: T1.9, B2
+- status: blocked
+- deps: T1.9, B2, T1.11
 - owner: implementer
 - files: core/src/ac/pki.rs, cli/src/ac.rs, docs/knowledge_base.md
 - kb: AC — local control options (T1.1 findings: TLS / certificates); Decisions (D20, hostname decision from T1.9); Gotchas (AC server security)
@@ -246,11 +246,11 @@ Goal: pick a local route for the S4NQ09WA51A and control it from the CLI. Route 
   - [ ] Tests: the constrained CA signs a server cert for the permitted name; a cert for any other name fails verification against it
   - [ ] The AC re-provisions with the constrained CA and `controlz ac status|set` still work
   - [ ] Result recorded in the KB; if the module rejects the constraint, revert to the unconstrained CA, re-provision, and record why
-- notes: needs the user at the AC (setup mode, Wi-Fi switch, password in their own Terminal), as in T1.9.
+- notes: needs the user at the AC (setup mode, Wi-Fi switch, password in their own Terminal), as in T1.9. Waits for T1.11 (user, 2026-12-03): the KB says the AC is never given our CA and accepts any server cert, so a name-constrained CA would protect nothing on the AC side. If T1.11 confirms that, drop T1.10. dropped — B5 device run (2026-12-04): the AC trusts whatever CA it fetches from `/route/certificate` over an unverified connection, so name constraints on our CA would not stop an impostor serving their own CA; see T1.12 (user, 2026-12-04).
 
 
 ### T1.11 — Does the AC check the server certificate? + plain-IP retest
-- status: todo
+- status: done
 - deps: T1.9, B2
 - owner: implementer
 - files: cli/src/ac.rs, core/src/ac/pki.rs, docs/knowledge_base.md
@@ -258,10 +258,38 @@ Goal: pick a local route for the S4NQ09WA51A and control it from the CLI. Route 
 - design: -
 - approach: From the 2026-11-28 security review: the AC is never given our CA (only `/route/certificate` serves it, and the AC never fetched it), so it most likely accepts any server certificate on 443 and 8883. Add a test-only way to serve (a) a server cert from an unrelated CA and (b) a cert with the wrong hostname; see whether the AC still connects. Then retest a plain IP as the route host (never fairly tested, because the AC wasn't contacting the Mac at all in that run). If it works, there's no DNS in the path at all, which shrinks T7.5 and removes the sslip.io/DNS-hijack path.
 - acceptance:
-  - [ ] Result for a foreign-CA cert and for a wrong-hostname cert recorded in the KB (connects / refuses)
-  - [ ] Plain IP as the route host tried on the device; result recorded; if it works, D22 amended with the user's OK
-  - [ ] The test-only cert options can't be used by accident in normal `serve` (flag clearly marked, off by default)
-- notes: needs the user at the AC (re-provisioning), so it waits for B2 (setup must not send the Wi-Fi password unchecked again).
+  - [x] Result for a foreign-CA cert and for a wrong-hostname cert recorded in the KB (connects / refuses)
+  - [x] Plain IP as the route host tried on the device; result recorded; if it works, D22 amended with the user's OK
+  - [x] The test-only cert options can't be used by accident in normal `serve` (flag clearly marked, off by default)
+- notes: needs the user at the AC (re-provisioning), so it waits for B2 (setup must not send the Wi-Fi password unchecked again). Results (2026-12-04): 8883 refuses a foreign CA (alert 48) and a wrong hostname (alert 42); plain IP refused (alert 42), D22 stands; 443 accepts any cert. The plain-IP run left the AC stuck on aic names (B5). Reviewer PASS. Closed with the user's OK together with B5 (2026-12-04).
+
+### T1.12 — Does the AC adopt a foreign CA from `/route/certificate`?
+- status: todo
+- deps: T1.11, B5
+- owner: implementer
+- files: core/src/ac/pki.rs, core/src/ac/cloud.rs, cli/src/ac.rs, docs/knowledge_base.md
+- kb: Gotchas (The AC accepts any server certificate — 2026-12-04 notes; AC switched to LG's "aic" hostnames); AC — local control options (Test-only server-cert override, device results; Resolver refuse rules); Decisions (D21, D22)
+- design: -
+- approach: From the B5 device run (2026-12-04): after setup the AC refused our server cert (alert 48), fetched `/route/certificate` over 443 without verifying it, then trusted our CA. Extend the test-only serve override so `/route/certificate` also serves the throwaway foreign CA that signed the presented server cert (in memory, nothing saved, off by default, conflicts with pinning). Then see whether the AC connects. Needs a setup cycle, because the AC re-fetches its CA after setup. The run must end with the AC re-provisioned on our real CA (B5 recipe: router DNS → Mac, full setup with the refuse flags). If it adopts the foreign CA, propose mitigations (e.g. keep the setup window short, warn when `/route/certificate` is fetched outside setup, T7.5).
+- acceptance:
+  - [ ] Test-only option covered by tests (foreign CA served on `/route/certificate` matches the presented chain; nothing written; can't combine with `--pin`/`--dns` pinning)
+  - [ ] Device result recorded in the KB (adopts / refuses), and the AC back on our real CA with `controlz ac status|set` working
+  - [ ] If it adopts: mitigation options written up for the user to choose from
+- notes: user asked to log it (2026-12-04). Needs the user at the AC and the router. Plan the recovery before the run (lesson from B5).
+
+### T1.13 — TLS accept helper cleanup
+- status: todo
+- deps: B5
+- owner: implementer
+- files: core/src/ac/tls.rs, core/src/ac/cloud.rs, core/src/ac/mqtt.rs, cli/src/ac.rs
+- kb: AC — local control options (TLS handshake logging (B5); Resolver refuse rules (B5))
+- design: -
+- approach: From the B5 review: move `cloud::accept_logged` into `tls.rs` as the one accept function (or make `tls::accept` return the SNI and log in the callers), so the handshake timeout and context setup exist once and mqtt.rs no longer imports from cloud.rs. Mention `prefix*.domain` in the `--dns-name` help (it is now accepted there too), or reject it for overrides.
+- acceptance:
+  - [ ] One TLS accept path used by cloud and mqtt; same logging and timeout; existing tests pass
+  - [ ] `--dns-name` help matches what it accepts (test)
+- notes: user asked to log it (2026-12-04). No device run needed.
+
 
 ## P2 — Swift bridge
 Goal: expose the Rust core to Swift with uniffi and a one-command build.
@@ -730,6 +758,24 @@ Goal: nice-to-haves.
   - [ ] Both doc comments added; KB "Implemented in B2" updated
 - notes: user asked to log it before T2.1 (2026-12-03).
 
+### B5 — AC stuck on LG "aic" hostnames, offline
+- status: done
+- severity: critical
+- deps: -
+- owner: implementer
+- affects: T1.9, T1.11
+- files: core/src/ac/dns.rs, core/src/ac/cloud.rs, core/src/ac/mqtt.rs, cli/src/ac.rs, docs/knowledge_base.md
+- kb: Gotchas (AC switched to LG's "aic" hostnames; The AC accepts any server certificate); AC — local control options (Test-only server-cert override: device results; provisioning procedure as run); Home network (provisioning DNS router procedure); Decisions (D21, D22)
+- design: -
+- repro: T1.11 device run (2026-12-04). After the plain-IP route host was refused on 8883, every later setup (`--hostname sslip --dns`, also with `--init`) and a full power cut leave the AC asking DNS only for `aic-common.lgthinq.com`, `common.iot.aic.lgthinq.com` and `aic-mclip.lgthinq.com`. It never asks `common.lgthinq.com` or fetches `/route`, so it never learns the sslip host; it refuses our cert by hostname (alert 42) and loops on `/route/certificate`. `controlz ac status|set` don't work.
+- approach: Option 2 first (user, 2026-12-04): during setup/`--dns`, our resolver refuses the `aic-*` / `*.aic.lgthinq.com` names with an empty NOERROR (NODATA) reply, never forwarded (user, 2026-12-04: NODATA rather than NXDOMAIN, so the AC does not retry a backup DNS server that would reach LG); generic repeatable `--dns-refuse <rule>` on setup/serve, off by default; also log the TLS SNI and failure reason at info for each 443/8883 handshake (user OK), so the module may fall back to `common.lgthinq.com` → `/route` → sslip. Keep it explicit and scoped to the setup window. No server certificate for LG hostnames (ruled out by the user). If it fails on the device, fallback: reset the AC's Wi-Fi module and re-run setup as in T1.9 (re-pin if its client cert changes), with the user's OK.
+- acceptance:
+  - [x] Resolver test: the aic names get NODATA (never forwarded) while `common.lgthinq.com` and the sslip host still resolve to ac.bind
+  - [x] On the device: the AC fetches `/route`, connects on 8883 to the sslip host, and `controlz ac status|set` work again
+  - [x] Result (and, if used, the reset fallback) recorded in the KB
+- notes: user asked to log it (2026-12-04). Until fixed, the AC may reach LG's real cloud once it renews its DHCP lease on normal DNS (it still holds its LG cert); the user may switch it off meanwhile. Needs the user at the AC and the router (DNS to the Mac). Device run 2026-12-04: serve --dns + refuse + power cut was not enough; a full `setup --hostname sslip --dns` with the three refuse flags brought the AC back (/route → sslip, our CA re-fetched, MQTT ok, `ac status|set` work). Reboot test on the normal serve left to the user. Reviewer PASS. Closed with the user's OK together with T1.11 (2026-12-04).
+
+
 ## Session log
 <!-- one line per finished task/session: date · task · outcome · commit -->
 - 2026-11-25 · bootstrap · plan + knowledge base written; TV found on the LAN · -
@@ -782,3 +828,5 @@ Goal: nice-to-haves.
 - 2026-11-28 · T1.8 done · own DNS responder (hickory-proto) for the one-time common.lgthinq.com lookup during setup; port 53 binds only on the wildcard address; router steps in the KB
 - 2026-11-28 · T1.9 done · real AC provisioned to the Mac (setup → serve, LG cert pinned D21, sslip hostname D22, MQTT 3.1); `controlz ac status|set` verified on the device; reboot test passed
 - 2026-12-03 · B2 done · setup checks the module's setup key before any byte (key list ships empty; first setup confirmed interactively with an optional sticker check, then the AC's uuid and key are remembered; `--new-device`, `--yes` only for the remembered AC), confirms between two connections, pinning window closes at first pin or 15 min, after-setup connect warning; device run passed
+- 2026-12-04 · T1.11 done · AC verifies the server cert on 8883 (foreign CA → alert 48, wrong host → alert 42); plain IP refused, sslip stays; 443 accepts any cert; test-only `serve --insecure-test-server-cert`
+- 2026-12-04 · B5 done · `--dns-refuse` (NODATA, never forwarded) + TLS SNI/failure logging; full setup with the aic names refused brought the AC back from LG's aic hostnames

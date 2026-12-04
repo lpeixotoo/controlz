@@ -15,6 +15,13 @@
 //! randomisation survives. Messages that are not a standard query with
 //! exactly one question are dropped.
 //!
+//! Refusing (B5, off by default): a name matching [`DnsConfig::refuse`] gets
+//! an empty authoritative NOERROR (NODATA) for every type and is never
+//! forwarded; refusing wins over overriding. NODATA rather than NXDOMAIN,
+//! so the client does not try a backup DNS server that would reach LG. Used
+//! to keep the AC off LG's `aic` hostnames, which it asks for instead of
+//! `common.lgthinq.com` once it has switched to them (KB: Gotchas).
+//!
 //! Forwarding: one fresh connected UDP socket per query (random source port,
 //! replies must carry the query id), [`UPSTREAM_TIMEOUT`] per attempt, one
 //! retry, then one TCP try, then SERVFAIL. Replies with TC set are passed
@@ -27,8 +34,8 @@
 //! and TCP connections, bounds every wait and stops on
 //! [`DnsServer::shutdown`] or drop. It is meant to run only while the module
 //! is being provisioned. Logs: the first sighting of each (peer, name, type)
-//! is logged at info when the name is overridden or mentions `lgthinq` or
-//! `amazonaws`, at debug otherwise.
+//! is logged at info when the name is overridden, refused or mentions
+//! `lgthinq` or `amazonaws`, at debug otherwise.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -77,37 +84,60 @@ const HEADER_LEN: usize = 12;
 const RCODE_NOERROR: u8 = 0;
 const RCODE_SERVFAIL: u8 = 2;
 
-/// A name the resolver answers itself.
+/// A set of names, for the names the resolver answers or refuses.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum NameRule {
     /// Exactly this name.
     Exact(String),
     /// Every name below this domain (not the domain itself), like `*.domain`.
     Suffix(String),
+    /// `prefix*.domain`: every name of exactly one label more than `domain`
+    /// whose first label starts with `prefix` (`aic-*.lgthinq.com` matches
+    /// `aic-common.lgthinq.com`, not `x.aic-common.lgthinq.com`).
+    LabelPrefix {
+        /// The start of the first label (non-empty, no `*`).
+        prefix: String,
+        /// The rest of the name, after the first label's dot.
+        domain: String,
+    },
 }
 
 impl NameRule {
-    /// Parses `name` (an exact name) or `.domain` (every name below it).
+    /// Parses `name` (an exact name), `.domain` (every name below it) or
+    /// `prefix*.domain` (one label more than `domain`, starting with
+    /// `prefix`; `*` only as the last character of the first label).
     /// Case-insensitive; a trailing dot is ignored.
     ///
     /// # Errors
     /// [`ControlError::Invalid`] unless the name is 1–253 characters of
-    /// labels made of ASCII letters, digits, `-` and `_`.
+    /// labels made of ASCII letters, digits, `-` and `_` (plus that one `*`).
     pub fn parse(rule: &str) -> Result<Self> {
+        let bad = || {
+            ControlError::invalid(format!(
+                "DNS name {rule:?} is not a name, .domain (every name below it) or \
+                 prefix*.domain (first label starting with prefix)"
+            ))
+        };
         let (suffix, name) = match rule.strip_prefix('.') {
             Some(rest) => (true, rest),
             None => (false, rule),
         };
         let name = normalize(name);
-        let label_ok = |l: &str| {
-            (1..=63).contains(&l.len())
-                && l.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        };
-        if name.is_empty() || name.len() > 253 || !name.split('.').all(label_ok) {
-            return Err(ControlError::invalid(format!(
-                "DNS name {rule:?} is not a name (or .domain for every name below it)"
-            )));
+        if name.len() > 253 {
+            return Err(bad());
+        }
+        let (first, rest) = name.split_once('.').unwrap_or((name.as_str(), ""));
+        if let Some(prefix) = first.strip_suffix('*') {
+            if suffix || !label_ok(prefix) || !name_ok(rest) {
+                return Err(bad());
+            }
+            return Ok(Self::LabelPrefix {
+                prefix: prefix.to_owned(),
+                domain: rest.to_owned(),
+            });
+        }
+        if !name_ok(&name) {
+            return Err(bad());
         }
         Ok(if suffix {
             Self::Suffix(name)
@@ -124,8 +154,24 @@ impl NameRule {
             Self::Suffix(domain) => name
                 .strip_suffix(domain.as_str())
                 .is_some_and(|head| head.len() > 1 && head.ends_with('.')),
+            Self::LabelPrefix { prefix, domain } => name
+                .split_once('.')
+                .is_some_and(|(first, rest)| rest == domain && first.starts_with(prefix.as_str())),
         }
     }
+}
+
+/// One DNS label: 1–63 ASCII letters, digits, `-` or `_`.
+fn label_ok(label: &str) -> bool {
+    (1..=63).contains(&label.len())
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// A non-empty name of at most 253 characters made of [`label_ok`] labels.
+fn name_ok(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 253 && name.split('.').all(label_ok)
 }
 
 impl fmt::Display for NameRule {
@@ -133,19 +179,25 @@ impl fmt::Display for NameRule {
         match self {
             Self::Exact(name) => f.write_str(name),
             Self::Suffix(domain) => write!(f, ".{domain}"),
+            Self::LabelPrefix { prefix, domain } => write!(f, "{prefix}*.{domain}"),
         }
     }
 }
+
+/// LG's setup host and its firmware typo: always answered with `bind`, so
+/// no refuse rule may match them ([`DnsConfig::validate`]).
+pub const SETUP_NAMES: [&str; 2] = ["common.lgthinq.com", "comon.lgthinq.com"];
 
 /// The names answered by default: LG's setup host (and its firmware typo)
 /// and everything under `lgthinq.com`.
 #[must_use]
 pub fn default_overrides() -> Vec<NameRule> {
-    vec![
-        NameRule::Exact("common.lgthinq.com".to_owned()),
-        NameRule::Exact("comon.lgthinq.com".to_owned()),
-        NameRule::Suffix("lgthinq.com".to_owned()),
-    ]
+    let mut rules: Vec<NameRule> = SETUP_NAMES
+        .iter()
+        .map(|name| NameRule::Exact((*name).to_owned()))
+        .collect();
+    rules.push(NameRule::Suffix("lgthinq.com".to_owned()));
+    rules
 }
 
 /// Lowercase, without a trailing dot.
@@ -166,12 +218,17 @@ pub struct DnsConfig {
     pub upstream: SocketAddr,
     /// Names answered with `bind`.
     pub overrides: Vec<NameRule>,
+    /// Names refused (B5): every query type gets an empty authoritative
+    /// NOERROR (NODATA), never forwarded. Wins over `overrides`. Empty by
+    /// default.
+    pub refuse: Vec<NameRule>,
     /// TTL of those answers, in seconds (non-zero).
     pub answer_ttl: u32,
 }
 
 impl DnsConfig {
-    /// Port 53, the default names, [`ANSWER_TTL`] and `upstream` on port 53.
+    /// Port 53, the default names, no refused names, [`ANSWER_TTL`] and
+    /// `upstream` on port 53.
     #[must_use]
     pub fn new(bind: IpAddr, upstream: IpAddr) -> Self {
         Self {
@@ -179,16 +236,38 @@ impl DnsConfig {
             port: DNS_PORT,
             upstream: SocketAddr::new(upstream, DNS_PORT),
             overrides: default_overrides(),
+            refuse: Vec::new(),
             answer_ttl: ANSWER_TTL,
         }
     }
 
-    /// Checks the addresses and the TTL.
+    /// Checks the addresses, the TTL and the refuse rules.
     ///
     /// # Errors
     /// [`ControlError::Invalid`] if `bind` or `upstream` is unspecified, the
-    /// upstream is this resolver itself, or the TTL is 0.
+    /// upstream is this resolver itself, the TTL is 0, or a refuse rule
+    /// matches one of [`SETUP_NAMES`] or an exact name of `overrides` (such
+    /// as the advertised host).
     pub fn validate(&self) -> Result<()> {
+        for rule in &self.refuse {
+            if let Some(name) = SETUP_NAMES.iter().find(|name| rule.matches(name)) {
+                return Err(ControlError::invalid(format!(
+                    "the DNS refuse rule {rule} matches {name}, which the AC must resolve \
+                     to this Mac"
+                )));
+            }
+            let answered = self.overrides.iter().any(|over| match over {
+                NameRule::Exact(name) => rule.matches(name),
+                _ => false,
+            });
+            if answered {
+                // The name may be the sslip host, which embeds this Mac's IP.
+                return Err(ControlError::invalid(format!(
+                    "the DNS refuse rule {rule} matches a name answered with this Mac's \
+                     address (the advertised host or a --dns-name)"
+                )));
+            }
+        }
         if self.bind.is_unspecified() {
             return Err(ControlError::invalid(
                 "the local DNS must answer with one interface address, not the unspecified address",
@@ -217,6 +296,19 @@ impl DnsConfig {
     fn is_overridden(&self, name: &str) -> bool {
         self.overrides.iter().any(|rule| rule.matches(name))
     }
+
+    fn is_refused(&self, name: &str) -> bool {
+        self.refuse.iter().any(|rule| rule.matches(name))
+    }
+}
+
+/// Joins rules for a log line.
+fn rule_list(rules: &[NameRule]) -> String {
+    rules
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// The running resolver. Stop it with [`shutdown`](Self::shutdown); dropping
@@ -242,12 +334,8 @@ impl DnsServer {
         tracing::info!(
             port = listen_addr.port(),
             upstream = %config.upstream,
-            names = %config
-                .overrides
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(","),
+            names = %rule_list(&config.overrides),
+            refuse = %rule_list(&config.refuse),
             "dns: resolver started"
         );
         let resolver = Arc::new(Resolver::new(config.clone()));
@@ -360,6 +448,28 @@ enum Action {
     Drop,
 }
 
+/// How a query's name is handled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Handling {
+    /// Refused: NODATA, never forwarded.
+    Refuse,
+    /// Answered with `bind`.
+    Override,
+    /// Relayed upstream.
+    Forward,
+}
+
+impl Handling {
+    /// The `action` field of the query log.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Refuse => "refuse",
+            Self::Override => "override",
+            Self::Forward => "forward",
+        }
+    }
+}
+
 /// The shared state of one resolver.
 struct Resolver {
     config: DnsConfig,
@@ -389,10 +499,20 @@ impl Resolver {
         let Some(question) = parse_query(query) else {
             return Action::Drop;
         };
-        let overridden = self.config.is_overridden(&question.name);
-        self.note(peer, &question, overridden);
-        if !overridden {
-            return Action::Forward(question);
+        let handling = if self.config.is_refused(&question.name) {
+            Handling::Refuse
+        } else if self.config.is_overridden(&question.name) {
+            Handling::Override
+        } else {
+            Handling::Forward
+        };
+        self.note(peer, &question, handling);
+        match handling {
+            Handling::Forward => return Action::Forward(question),
+            Handling::Refuse => {
+                return Action::Reply(build_reply(query, question.end, ReplyKind::NoData));
+            }
+            Handling::Override => {}
         }
         let answer = (question.qclass == DNSClass::IN
             && question.qtype == family_type(self.config.bind))
@@ -408,7 +528,7 @@ impl Resolver {
     }
 
     /// Logs the first sighting of (peer, name, type).
-    fn note(&self, peer: IpAddr, question: &Question, overridden: bool) {
+    fn note(&self, peer: IpAddr, question: &Question, handling: Handling) {
         let key = (peer, question.name.clone(), u16::from(question.qtype));
         let first = {
             let mut logged = self.logged.lock().unwrap_or_else(PoisonError::into_inner);
@@ -428,8 +548,8 @@ impl Resolver {
         if !first {
             return;
         }
-        let action = if overridden { "override" } else { "forward" };
-        if is_interesting(&question.name, overridden) {
+        let action = handling.as_str();
+        if is_interesting(&question.name, handling != Handling::Forward) {
             tracing::info!(%peer, name = %question.name, qtype = %question.qtype, action, "dns: query");
         } else {
             tracing::debug!(%peer, name = %question.name, qtype = %question.qtype, action, "dns: query");
@@ -476,9 +596,10 @@ impl Resolver {
     }
 }
 
-/// Names worth an info line: ours, LG's and those of AWS `IoT`.
-fn is_interesting(name: &str, overridden: bool) -> bool {
-    overridden || name.contains("lgthinq") || name.contains("amazonaws")
+/// Names worth an info line: ours (answered or refused), LG's and those of
+/// AWS `IoT`.
+fn is_interesting(name: &str, ours: bool) -> bool {
+    ours || name.contains("lgthinq") || name.contains("amazonaws")
 }
 
 /// The address record type of `ip`'s family.
@@ -533,6 +654,8 @@ fn question_end(packet: &[u8]) -> Option<usize> {
 enum ReplyKind {
     /// Authoritative NOERROR, with one address record or none.
     Answer { address: Option<IpAddr>, ttl: u32 },
+    /// Authoritative NOERROR without records (NODATA): a refused name.
+    NoData,
     /// SERVFAIL.
     ServFail,
     /// NOERROR with TC set and no records: retry over TCP.
@@ -545,6 +668,7 @@ enum ReplyKind {
 fn build_reply(query: &[u8], question_end: usize, kind: ReplyKind) -> Vec<u8> {
     let (rcode, authoritative, truncated, address, ttl) = match kind {
         ReplyKind::Answer { address, ttl } => (RCODE_NOERROR, true, false, address, ttl),
+        ReplyKind::NoData => (RCODE_NOERROR, true, false, None, 0),
         ReplyKind::ServFail => (RCODE_SERVFAIL, false, false, None, 0),
         ReplyKind::Truncated => (RCODE_NOERROR, false, true, None, 0),
     };
@@ -1010,6 +1134,242 @@ mod tests {
         assert_eq!(r.logged.lock().unwrap().len(), MAX_LOGGED);
     }
 
+    // --- refuse rules (B5) -------------------------------------------------
+
+    /// The names the AC asked for instead of `common.lgthinq.com` (B5).
+    const AIC_NAMES: [&str; 3] = [
+        "aic-common.lgthinq.com",
+        "common.iot.aic.lgthinq.com",
+        "aic-mclip.lgthinq.com",
+    ];
+    /// An advertised host like `--hostname sslip` makes.
+    const SSLIP_HOST: &str = "192-0-2-5.sslip.io"; // privacy:allow (TEST-NET-1)
+
+    /// The B5 recipe: `aic-*.lgthinq.com`, `aic.lgthinq.com`, `.aic.lgthinq.com`.
+    fn aic_rules() -> Vec<NameRule> {
+        ["aic-*.lgthinq.com", "aic.lgthinq.com", ".aic.lgthinq.com"]
+            .into_iter()
+            .map(|rule| NameRule::parse(rule).unwrap())
+            .collect()
+    }
+
+    /// The defaults plus the sslip host, refusing the B5 recipe.
+    fn refusing_config() -> DnsConfig {
+        let mut config = DnsConfig::new(BIND, DEFAULT_UPSTREAM);
+        config
+            .overrides
+            .push(NameRule::Exact(SSLIP_HOST.to_owned()));
+        config.refuse = aic_rules();
+        config
+    }
+
+    #[test]
+    fn label_prefix_rules_parse_and_match() {
+        let rule = NameRule::parse("AIC-*.LGThinQ.com.").unwrap();
+        assert_eq!(
+            rule,
+            NameRule::LabelPrefix {
+                prefix: "aic-".to_owned(),
+                domain: "lgthinq.com".to_owned(),
+            }
+        );
+        assert_eq!(rule.to_string(), "aic-*.lgthinq.com");
+        assert_eq!(NameRule::parse(&rule.to_string()).unwrap(), rule);
+        for name in [
+            "aic-common.lgthinq.com",
+            "aic-mclip.lgthinq.com",
+            "aic-.lgthinq.com",
+        ] {
+            assert!(rule.matches(name), "{name}");
+        }
+        for name in [
+            "aic.lgthinq.com",
+            "common.lgthinq.com",
+            "x.aic-common.lgthinq.com",
+            "aic-common.lgthinq.com.example.org",
+            "aic-common.notlgthinq.com",
+            "lgthinq.com",
+        ] {
+            assert!(!rule.matches(name), "{name}");
+        }
+        for bad in [
+            "*.lgthinq.com",
+            "*",
+            "aic-*",
+            "aic-*.",
+            ".aic-*.lgthinq.com",
+            "a*c.lgthinq.com",
+            "aic-**.lgthinq.com",
+            "aic-*.*.com",
+            "x.aic-*.lgthinq.com",
+            "aic-*.lg thinq.com",
+        ] {
+            assert!(NameRule::parse(bad).is_err(), "{bad:?}");
+        }
+        for (text, rule) in [
+            (
+                "aic.lgthinq.com",
+                NameRule::Exact("aic.lgthinq.com".to_owned()),
+            ),
+            (
+                ".aic.lgthinq.com",
+                NameRule::Suffix("aic.lgthinq.com".to_owned()),
+            ),
+        ] {
+            assert_eq!(NameRule::parse(text).unwrap(), rule);
+            assert_eq!(rule.to_string(), text);
+        }
+    }
+
+    #[test]
+    fn the_aic_recipe_covers_the_aic_names_only() {
+        let config = refusing_config();
+        for name in AIC_NAMES
+            .into_iter()
+            .chain(["aic.lgthinq.com", "a.b.aic.lgthinq.com"])
+        {
+            assert!(config.is_refused(name), "{name}");
+        }
+        // The apex rule matters: `.aic.lgthinq.com` alone leaves it out.
+        assert!(
+            !NameRule::parse(".aic.lgthinq.com")
+                .unwrap()
+                .matches("aic.lgthinq.com")
+        );
+        for name in [
+            "common.lgthinq.com",
+            "comon.lgthinq.com",
+            "kic-common.lgthinq.com",
+            "aicx.lgthinq.com",
+            "aic.lgthinq.com.example.org",
+            SSLIP_HOST,
+        ] {
+            assert!(!config.is_refused(name), "{name}");
+        }
+        assert_eq!(DnsConfig::new(BIND, DEFAULT_UPSTREAM).refuse, Vec::new());
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn refused_names_get_nodata_for_every_type() {
+        let r = Resolver::new(refusing_config());
+        for name in AIC_NAMES {
+            for qtype in [RecordType::A, RecordType::AAAA, RecordType::TXT] {
+                let raw = query(0x2B2B, &format!("{}.", name.to_ascii_uppercase()), qtype);
+                // A reply, never `Action::Forward`: nothing goes upstream.
+                let action = r.decide(&raw, PEER);
+                let Action::Reply(bytes) = &action else {
+                    panic!("{name} {qtype}: {action:?}");
+                };
+                let end = question_end(&raw).unwrap();
+                assert_eq!(bytes[HEADER_LEN..end], raw[HEADER_LEN..end], "{name}");
+                let reply = reply_of(action);
+                assert_eq!(reply.metadata.id, 0x2B2B);
+                assert_eq!(reply.metadata.message_type, MessageType::Response);
+                assert_eq!(reply.metadata.response_code, ResponseCode::NoError);
+                assert!(reply.metadata.authoritative, "{name} {qtype}");
+                assert!(!reply.metadata.truncation);
+                assert_eq!(reply.queries.len(), 1);
+                assert_eq!(reply.answers, [], "{name} {qtype}");
+                assert_eq!(reply.authorities, []);
+                assert_eq!(reply.additionals, []);
+            }
+        }
+    }
+
+    #[test]
+    fn refusing_leaves_the_setup_and_sslip_hosts_answered() {
+        let r = Resolver::new(refusing_config());
+        for name in [
+            "common.lgthinq.com.",
+            "comon.lgthinq.com.",
+            "192-0-2-5.sslip.io.",
+        ] {
+            let reply = reply_of(r.decide(&query(3, name, RecordType::A), PEER));
+            assert_eq!(addresses(&reply), [BIND], "{name}");
+        }
+        let action = r.decide(&query(4, "example.org.", RecordType::A), PEER);
+        assert!(matches!(action, Action::Forward(_)), "{action:?}");
+    }
+
+    #[test]
+    fn refuse_beats_override() {
+        // `.lgthinq.com` (a default override) covers aic-common.lgthinq.com.
+        let mut config = DnsConfig::new(BIND, DEFAULT_UPSTREAM);
+        assert!(config.is_overridden("aic-common.lgthinq.com"));
+        let before = reply_of(
+            Resolver::new(config.clone())
+                .decide(&query(1, "aic-common.lgthinq.com.", RecordType::A), PEER),
+        );
+        assert_eq!(addresses(&before), [BIND]);
+        config.refuse = aic_rules();
+        let after = reply_of(
+            Resolver::new(config).decide(&query(1, "aic-common.lgthinq.com.", RecordType::A), PEER),
+        );
+        assert_eq!(after.answers, []);
+        assert!(after.metadata.authoritative);
+    }
+
+    #[test]
+    fn refuse_rules_must_spare_the_answered_names() {
+        for rule in [
+            ".lgthinq.com",
+            "common.lgthinq.com",
+            "comon.lgthinq.com",
+            "com*.lgthinq.com",
+            ".sslip.io",
+            "192-0-2-5.sslip.io", // privacy:allow (TEST-NET-1)
+            "192-*.sslip.io",
+        ] {
+            let mut config = refusing_config();
+            config.refuse.push(NameRule::parse(rule).unwrap());
+            let err = config.validate().unwrap_err().to_string();
+            assert!(err.contains("refuse rule"), "{rule}: {err}");
+            if !rule.contains("192-0-2-5") {
+                assert!(
+                    !err.contains("192-0-2-5"),
+                    "keeps the host off screen: {err}"
+                );
+            }
+        }
+        // A refused suffix that only covers names below an answered one is fine.
+        let mut config = refusing_config();
+        config
+            .refuse
+            .push(NameRule::parse(".common.lgthinq.com").unwrap());
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn refused_queries_are_logged_as_refuse() {
+        #[derive(Clone, Default)]
+        struct Buffer(Arc<Mutex<Vec<u8>>>);
+        impl io::Write for Buffer {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let buffer = Buffer::default();
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let r = Resolver::new(refusing_config());
+        tracing::subscriber::with_default(subscriber, || {
+            let _ = r.decide(&query(1, "aic-mclip.lgthinq.com.", RecordType::A), PEER);
+            let _ = r.decide(&query(2, "aic-mclip.lgthinq.com.", RecordType::A), PEER);
+        });
+        let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(logs.matches("action=\"refuse\"").count(), 1, "{logs}");
+        assert!(logs.contains("name=aic-mclip.lgthinq.com"), "{logs}");
+    }
+
     // --- loopback integration: a fake upstream on 127.0.0.1 ---------------
 
     /// What the fake upstream does with each query.
@@ -1093,11 +1453,20 @@ mod tests {
     }
 
     async fn start_server(bind: IpAddr, upstream: SocketAddr) -> DnsServer {
+        start_server_refusing(bind, upstream, Vec::new()).await
+    }
+
+    async fn start_server_refusing(
+        bind: IpAddr,
+        upstream: SocketAddr,
+        refuse: Vec<NameRule>,
+    ) -> DnsServer {
         let config = DnsConfig {
             bind,
             port: 0,
             upstream,
             overrides: default_overrides(),
+            refuse,
             answer_ttl: ANSWER_TTL,
         };
         DnsServer::start(&config).await.unwrap()
@@ -1170,6 +1539,32 @@ mod tests {
         assert_eq!(addresses(&replies[0]), [LOOPBACK]);
         assert_eq!(addresses(&replies[1]), [IpAddr::V4(UPSTREAM_ANSWER)]);
         assert_eq!(replies[1].metadata.id, 2);
+    }
+
+    #[tokio::test]
+    async fn refused_names_get_nodata_over_udp_and_tcp() {
+        // A live upstream: anything forwarded would come back with its A record.
+        let (upstream, _fake) = fake_upstream(Upstream::Answer).await;
+        let server = start_server_refusing(LOOPBACK, upstream, aic_rules()).await;
+        let addr = server_addr(&server);
+        for (i, name) in (1..).zip(AIC_NAMES) {
+            let raw = query(i, &format!("{name}."), RecordType::A);
+            let udp = ask_udp(addr, &raw, WAIT).await.unwrap();
+            let tcp = ask_tcp(addr, &[raw]).await.remove(0);
+            for reply in [udp, tcp] {
+                assert_eq!(reply.metadata.id, i);
+                assert_eq!(reply.metadata.response_code, ResponseCode::NoError);
+                assert!(reply.metadata.authoritative, "{name}");
+                assert_eq!(reply.answers, [], "{name}");
+            }
+        }
+        let ours = ask_udp(addr, &query(9, "common.lgthinq.com.", RecordType::A), WAIT)
+            .await
+            .unwrap();
+        assert_eq!(addresses(&ours), [LOOPBACK]);
+        let other = ask_tcp(addr, &[query(10, "example.org.", RecordType::A)]).await;
+        assert_eq!(addresses(&other[0]), [IpAddr::V4(UPSTREAM_ANSWER)]);
+        server.shutdown().await;
     }
 
     #[tokio::test]

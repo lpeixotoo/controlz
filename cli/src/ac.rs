@@ -19,12 +19,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use controlz_core::ac::cloud::{API_PORT, CloudConfig, MQTT_PORT};
 use controlz_core::ac::controller::{AcChange, AcController, AcStatus, Milestone, ServeConfig};
 use controlz_core::ac::dns::{self, DnsConfig, DnsServer, NameRule};
 use controlz_core::ac::mqtt::{PIN_WINDOW, Pinning};
-use controlz_core::ac::pki::{ModulePins, Pki};
+use controlz_core::ac::pki::{ModulePins, Pki, TestServerCert};
 use controlz_core::ac::setup::{
     self, CONFIRM_TIMEOUT, DeviceInfo, KeyStatus, ModuleTrust, ProvisionError, ProvisionRequest,
     Release, SetupCheck, UuidStatus,
@@ -100,6 +100,40 @@ pub struct ServeArgs {
     /// connect if none is pinned yet; `--dns` implies it
     #[arg(long)]
     pin: bool,
+    /// TEST ONLY (T1.11): present a deliberately wrong server certificate on
+    /// 443 and 8883 (in memory, nothing saved) to see whether the AC checks
+    /// it; never use for normal serving
+    #[arg(long, value_name = "KIND", conflicts_with_all = ["pin", "dns"])]
+    insecure_test_server_cert: Option<TestCertArg>,
+}
+
+/// `--insecure-test-server-cert` values (TEST ONLY, T1.11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum TestCertArg {
+    /// Right hostname, signed by a throwaway CA the AC never got
+    ForeignCa,
+    /// Signed by our server CA, but for wrong-host.invalid
+    WrongHost,
+}
+
+impl TestCertArg {
+    fn kind(self) -> TestServerCert {
+        match self {
+            Self::ForeignCa => TestServerCert::ForeignCa,
+            Self::WrongHost => TestServerCert::WrongHost,
+        }
+    }
+
+    fn banner(self) -> String {
+        let kind = match self {
+            Self::ForeignCa => "foreign-CA",
+            Self::WrongHost => "wrong-hostname",
+        };
+        format!(
+            "serve: TEST ONLY: presenting a {kind} server certificate on 443 and 8883; \
+             nothing is saved"
+        )
+    }
 }
 
 /// The provisioning DNS fallback flags, shared by `setup` and `serve`.
@@ -116,6 +150,14 @@ pub struct DnsArgs {
     /// means every name below that domain)
     #[arg(long = "dns-name", value_name = "NAME", requires = "dns")]
     dns_names: Vec<String>,
+    /// A name `--dns` refuses with an empty answer (NODATA), never forwarded
+    /// (repeatable): `name`, `.domain` (every name below it) or
+    /// `prefix*.domain`; wins over the answered names but must not match
+    /// common.lgthinq.com or the advertised host. For an AC stuck on LG's
+    /// "aic" names: --dns-refuse 'aic-*.lgthinq.com' --dns-refuse
+    /// aic.lgthinq.com --dns-refuse .aic.lgthinq.com
+    #[arg(long = "dns-refuse", value_name = "RULE", requires = "dns")]
+    dns_refuse: Vec<String>,
 }
 
 impl Default for DnsArgs {
@@ -124,6 +166,7 @@ impl Default for DnsArgs {
             dns: false,
             dns_upstream: dns::DEFAULT_UPSTREAM,
             dns_names: Vec::new(),
+            dns_refuse: Vec::new(),
         }
     }
 }
@@ -783,7 +826,11 @@ fn run_serve(args: &ServeArgs) -> Result<(), Error> {
     let bind = configured_bind(&cfg)?;
     let dns_config = dns_config(&args.dns, bind, &host)?;
     let pki_dir = Pki::default_dir()?;
-    let pki = Pki::load_or_create(&pki_dir, &host)?;
+    let mut pki = Pki::load_or_create(&pki_dir, &host)?;
+    if let Some(test_cert) = args.insecure_test_server_cert {
+        pki = pki.with_test_server_cert(test_cert.kind(), &host)?;
+        println!("{}", test_cert.banner());
+    }
     let runtime = runtime()?;
     let listener = runtime.block_on(ac_ipc::bind(&ac_ipc::default_socket_path()?))?;
     let _dns = start_dns(&runtime, dns_config.as_ref(), RouterSteps::Serve)?;
@@ -821,7 +868,8 @@ fn serve_config(
 }
 
 /// The resolver config for `--dns`: the default names, the advertised host
-/// when it is a DNS name, and every `--dns-name`; `None` without `--dns`.
+/// when it is a DNS name, every `--dns-name`, and the `--dns-refuse` rules;
+/// `None` without `--dns`.
 fn dns_config(args: &DnsArgs, bind: IpAddr, host: &str) -> Result<Option<DnsConfig>, Error> {
     if !args.dns {
         return Ok(None);
@@ -833,10 +881,24 @@ fn dns_config(args: &DnsArgs, bind: IpAddr, host: &str) -> Result<Option<DnsConf
     for name in &args.dns_names {
         config.overrides.push(NameRule::parse(name)?);
     }
+    for rule in &args.dns_refuse {
+        config.refuse.push(NameRule::parse(rule)?);
+    }
     let mut seen = std::collections::HashSet::new();
     config.overrides.retain(|rule| seen.insert(rule.clone()));
+    let mut seen = std::collections::HashSet::new();
+    config.refuse.retain(|rule| seen.insert(rule.clone()));
     config.validate()?;
     Ok(Some(config))
+}
+
+/// The `dns: refusing …` line, when `--dns-refuse` was given.
+fn refuse_line(config: &DnsConfig) -> Option<String> {
+    if config.refuse.is_empty() {
+        return None;
+    }
+    let rules: Vec<String> = config.refuse.iter().map(ToString::to_string).collect();
+    Some(format!("dns: refusing {} (NODATA)", rules.join(", ")))
 }
 
 /// Which command prints the router steps (the order differs).
@@ -865,6 +927,9 @@ fn start_dns(
         server.listen_addr().port(),
         config.upstream
     );
+    if let Some(line) = refuse_line(config) {
+        println!("{line}");
+    }
     print!("{}", router_steps(steps));
     Ok(Some(server))
 }
@@ -1785,8 +1850,11 @@ mod tests {
                 ".iot.example.net".to_owned(),
                 "Common.LGThinQ.com".to_owned(),
             ],
+            dns_refuse: Vec::new(),
         };
         let config = dns_config(&args, v4, "ac.example.org").unwrap().unwrap();
+        assert_eq!(config.refuse, []);
+        assert_eq!(refuse_line(&config), None);
         let names: Vec<String> = config.overrides.iter().map(ToString::to_string).collect();
         assert_eq!(
             names,
@@ -1813,6 +1881,54 @@ mod tests {
             ..args
         };
         assert!(dns_config(&looped, v4, "ac.example.org").is_err());
+    }
+
+    /// The B5 recipe for an AC stuck on LG's "aic" names.
+    const AIC_RECIPE: [&str; 3] = ["aic-*.lgthinq.com", "aic.lgthinq.com", ".aic.lgthinq.com"];
+
+    #[test]
+    fn dns_refuse_rules_from_flags() {
+        let v4: IpAddr = "192.0.2.5".parse().unwrap(); // privacy:allow (TEST-NET-1)
+        let sslip = "192-0-2-5.sslip.io"; // privacy:allow (TEST-NET-1)
+        let refusing = |rules: &[&str]| DnsArgs {
+            dns: true,
+            dns_refuse: rules.iter().map(|r| (*r).to_owned()).collect(),
+            ..DnsArgs::default()
+        };
+        let mut recipe = AIC_RECIPE.to_vec();
+        recipe.push("AIC.LGThinQ.com."); // a duplicate, once normalized
+        let config = dns_config(&refusing(&recipe), v4, sslip).unwrap().unwrap();
+        let rules: Vec<String> = config.refuse.iter().map(ToString::to_string).collect();
+        assert_eq!(rules, AIC_RECIPE);
+        assert_eq!(
+            refuse_line(&config).unwrap(),
+            "dns: refusing aic-*.lgthinq.com, aic.lgthinq.com, .aic.lgthinq.com (NODATA)"
+        );
+        assert!(
+            config
+                .overrides
+                .contains(&NameRule::Exact(sslip.to_owned())),
+            "the sslip host is still answered"
+        );
+        for conflict in [
+            ".lgthinq.com",
+            "common.lgthinq.com",
+            "comon.lgthinq.com",
+            ".sslip.io",
+            "192-*.sslip.io",
+        ] {
+            let err = dns_config(&refusing(&[conflict]), v4, sslip).unwrap_err();
+            assert!(err.to_string().contains("refuse rule"), "{conflict}: {err}");
+        }
+        for bad in ["*.lgthinq.com", "not a name", ".aic-*.lgthinq.com"] {
+            assert!(dns_config(&refusing(&[bad]), v4, sslip).is_err(), "{bad}");
+        }
+        // A --dns-name is protected like the advertised host.
+        let named = DnsArgs {
+            dns_names: vec!["aic-extra.lgthinq.com".to_owned()],
+            ..refusing(&AIC_RECIPE)
+        };
+        assert!(dns_config(&named, v4, sslip).is_err());
     }
 
     #[derive(Debug, Parser)]
@@ -1856,6 +1972,51 @@ mod tests {
     }
 
     #[test]
+    fn test_server_cert_flag_is_serve_only_and_off_by_default() {
+        let test_cert = |args: &[&str]| {
+            let AcCmd::Serve(serve) = parse_ac(args).unwrap() else {
+                panic!("not serve");
+            };
+            serve.insecure_test_server_cert
+        };
+        assert_eq!(test_cert(&["serve"]), None);
+        assert_eq!(ServeArgs::default().insecure_test_server_cert, None);
+        let flag = "--insecure-test-server-cert";
+        assert_eq!(
+            test_cert(&["serve", flag, "foreign-ca"]),
+            Some(TestCertArg::ForeignCa)
+        );
+        assert_eq!(
+            test_cert(&["serve", flag, "wrong-host"]),
+            Some(TestCertArg::WrongHost)
+        );
+        assert!(parse_ac(&["serve", flag]).is_err(), "needs a kind");
+        assert!(parse_ac(&["serve", flag, "other"]).is_err());
+        assert!(parse_ac(&["serve", flag, "foreign-ca", "--pin"]).is_err());
+        assert!(parse_ac(&["serve", flag, "wrong-host", "--dns"]).is_err());
+        assert!(parse_ac(&["setup", "--host", "controlz.test", flag, "wrong-host"]).is_err());
+        assert_eq!(TestCertArg::ForeignCa.kind(), TestServerCert::ForeignCa);
+        assert_eq!(TestCertArg::WrongHost.kind(), TestServerCert::WrongHost);
+        for arg in [TestCertArg::ForeignCa, TestCertArg::WrongHost] {
+            let banner = arg.banner();
+            assert!(banner.starts_with("serve: TEST ONLY: "), "{banner}");
+            assert!(banner.contains("443 and 8883"), "{banner}");
+        }
+    }
+
+    #[test]
+    fn test_server_cert_help_says_test_only() {
+        use clap::CommandFactory as _;
+        let help = AcCli::command()
+            .find_subcommand_mut("serve")
+            .unwrap()
+            .render_help()
+            .to_string();
+        assert!(help.contains("--insecure-test-server-cert"), "{help}");
+        assert!(help.contains("TEST ONLY (T1.11)"), "{help}");
+    }
+
+    #[test]
     fn dns_flags_parse_on_setup_and_serve() {
         let AcCmd::Serve(plain) = parse_ac(&["serve"]).unwrap() else {
             panic!("not serve");
@@ -1877,6 +2038,35 @@ mod tests {
         assert!(with.dns.dns);
         assert_eq!(with.dns.dns_upstream.to_string(), "192.0.2.1"); // privacy:allow
         assert_eq!(with.dns.dns_names, [".iot.example.net", "a.example.org"]);
+        assert_eq!(with.dns.dns_refuse, Vec::<String>::new());
+        let refuse_flags: Vec<&str> = AIC_RECIPE
+            .iter()
+            .flat_map(|rule| ["--dns-refuse", rule])
+            .collect();
+        let AcCmd::Serve(refusing) =
+            parse_ac(&[&["serve", "--dns"], &refuse_flags[..]].concat()).unwrap()
+        else {
+            panic!("not serve");
+        };
+        assert_eq!(refusing.dns.dns_refuse, AIC_RECIPE);
+        let AcCmd::Setup(refusing) = parse_ac(
+            &[
+                &[
+                    "setup",
+                    "--host",
+                    "controlz.test",
+                    "--ssid",
+                    "fake-ssid",
+                    "--dns",
+                ],
+                &refuse_flags[..],
+            ]
+            .concat(),
+        )
+        .unwrap() else {
+            panic!("not setup");
+        };
+        assert_eq!(refusing.dns.dns_refuse, AIC_RECIPE);
         let AcCmd::Setup(setup) = parse_ac(&[
             "setup",
             "--host",
@@ -1893,6 +2083,16 @@ mod tests {
         for needs_dns in [
             &["serve", "--dns-name", "a.example.org"][..],
             &["serve", "--dns-upstream", "192.0.2.1"], // privacy:allow (TEST-NET-1)
+            &["serve", "--dns-refuse", "aic.lgthinq.com"],
+            &[
+                "setup",
+                "--host",
+                "controlz.test",
+                "--ssid",
+                "fake-ssid",
+                "--dns-refuse",
+                "aic.lgthinq.com",
+            ],
         ] {
             assert!(parse_ac(needs_dns).is_err(), "{needs_dns:?}");
         }
